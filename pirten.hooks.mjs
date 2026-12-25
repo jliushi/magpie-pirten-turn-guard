@@ -1,0 +1,97 @@
+import { statSync } from 'node:fs'
+import { open } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { candidate } from './handoff.mjs'
+import { transfer } from './launch.mjs'
+
+const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
+const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
+
+function logError(error) {
+  const code = error.code || error.message
+  console.warn('[pirten-handoff]', /^[a-zA-Z_-]+$/.test(code) ? code : 'read-error')
+}
+
+// Start at EOF on the first live request. The usage file is appended at response time.
+// No request or response is modified. The watcher stops when traffic goes idle.
+export function followUsage(file, consume) {
+  let offset = statSync(file).size
+  let fragment = Buffer.alloc(0)
+  return async function readNew(now) {
+    const handle = await open(file, 'r')
+    try {
+      const { size } = await handle.stat()
+      if (size < offset) {
+        offset = 0
+        fragment = Buffer.alloc(0)
+      }
+      if (size === offset) return
+      const chunk = Buffer.alloc(Math.min(size - offset, 1024 * 1024))
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset)
+      offset += bytesRead
+      const data = Buffer.concat([fragment, chunk.subarray(0, bytesRead)])
+      const boundary = data.lastIndexOf(10) + 1
+      fragment = Buffer.from(data.subarray(boundary))
+      for (const line of data.subarray(0, boundary).toString('utf8').split('\n')) {
+        if (!line.includes('pirten')) continue
+        let row
+        try { row = JSON.parse(line) } catch { continue }
+        const request = candidate(row, now)
+        if (request) consume(request)
+      }
+    } finally {
+      await handle.close()
+    }
+  }
+}
+
+let timer, until, delay, tabMode
+const pending = new Map()
+
+function schedule(request) {
+  clearTimeout(pending.get(request.id))
+  const task = setTimeout(async () => {
+    pending.delete(request.id)
+    try {
+      const status = await transfer(home, { ...request, tabMode })
+      console.info('[pirten-handoff]', request.id.slice(0, 8), status)
+    } catch (error) {
+      logError(error)
+    }
+  }, delay)
+  pending.set(request.id, task)
+}
+
+function stop() {
+  clearInterval(timer)
+  timer = undefined
+  for (const task of pending.values()) clearTimeout(task)
+  pending.clear()
+}
+
+export function onRequest(_body, ctx) {
+  if (ctx.options?.enabled === false) {
+    stop()
+    return
+  }
+  if (process.platform !== 'win32' || ctx.protocol !== 'responses') return
+  tabMode = ctx.options?.tabMode === 'new' ? 'new' : 'same'
+  delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
+  until = Date.now() + 180000
+  if (timer) return
+  try {
+    const readNew = followUsage(usage, schedule)
+    let busy = false
+    timer = setInterval(async () => {
+      if (busy) return
+      if (Date.now() > until && !pending.size) return stop()
+      busy = true
+      try { await readNew(Date.now()) } catch (error) { logError(error) }
+      finally { busy = false }
+    }, 1000)
+    timer.unref()
+  } catch (error) {
+    logError(error)
+  }
+}

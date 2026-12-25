@@ -1,0 +1,127 @@
+import { createReadStream } from 'node:fs'
+import { readFile, readdir, stat } from 'node:fs/promises'
+import { createInterface } from 'node:readline'
+import path from 'node:path'
+
+const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+const limitError = /pirten[：:]\s*本会话累计调用已达\s*100\s*次上限[，,]\s*请新开会话继续/i
+const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
+const seconds = 1000
+
+// Only a new rejection from the local Codex client is a candidate.
+export function candidate(row, now) {
+  if (row.agent !== 'codex' || row.provider !== 'pirten' ||
+      (row.client_ip && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) ||
+      row.status !== 400 || row.upstream_status !== 400 ||
+      row.ep !== '/v1/responses' || !sessionId.test(row.session) ||
+      (row.native_session && row.native_session !== row.session)) return
+  const ended = Date.parse(row.t) + Number(row.ms)
+  if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
+  return { id: row.session, model: 'pirten/' + row.model, ended }
+}
+
+// Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
+export async function findRollout(home, id) {
+  if (!sessionId.test(id)) return
+  const created = new Date(parseInt(id.replaceAll('-', '').slice(0, 12), 16))
+  const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()]
+    .map(n => String(n).padStart(2, '0'))
+  const folder = path.join(home, 'sessions', ...date)
+  const names = await readdir(folder)
+  const file = names.find(name => name.startsWith('rollout-') && name.endsWith('-' + id + '.jsonl'))
+  if (file) return path.join(folder, file)
+}
+
+function messageText(item) {
+  return item.content.filter(part => ['input_text', 'output_text', 'text'].includes(part.type))
+    .map(part => part.text).join('\n').trim()
+}
+
+function clip(text, max, line) {
+  if (text.length <= max) return text
+  return text.slice(0, max / 2) + '\n…中间内容见原记录第 ' + line + ' 行…\n' + text.slice(-max / 2)
+}
+
+async function previousBrief(home, id, cwd) {
+  if (!sessionId.test(id)) return
+  const file = path.join(home, 'pirten-handoff', id, 'brief.json')
+  const prior = JSON.parse(await readFile(file, 'utf8'))
+  if (prior.source === id && prior.cwd === cwd) return prior
+}
+
+// Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
+export async function readHandoff(home, file, request) {
+  const version = await stat(file)
+  const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  let meta, turn, started, end, parent, line = 0
+  const user = [], progress = [], files = new Set()
+  let lastTool
+  for await (const raw of lines) {
+    line++
+    if (!raw.trim()) continue
+    const record = JSON.parse(raw)
+    const p = record.payload
+    if (record.type === 'session_meta') {
+      meta = p
+      if (meta.id !== request.id || meta.source !== 'cli' || meta.originator !== 'codex-tui' ||
+          meta.model_provider !== 'magpie' || (meta.thread_source && meta.thread_source !== 'user')) return
+    }
+    if (record.type === 'turn_context') turn = p
+    if (record.type === 'event_msg' && p.type === 'task_started') started = p.turn_id
+    end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
+    if (record.type !== 'response_item') continue
+    if (p.type === 'message' && p.role === 'user') {
+      const text = messageText(p)
+      if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
+      const match = text.match(handoffTag)
+      if (match && !user.length) {
+        parent = match[1]
+        continue
+      }
+      const images = p.content.some(part => part.type === 'input_image')
+      if (text || images) user.push({ line, text: clip(text, 16000, line), images })
+    }
+    if (p.type === 'message' && p.role === 'assistant' && ['commentary', 'final_answer'].includes(p.phase)) {
+      progress.push({ line, text: clip(messageText(p), 2000, line) })
+    }
+    if (['custom_tool_call', 'function_call'].includes(p.type)) {
+      lastTool = { name: p.name, line, resultLine: null, id: p.call_id }
+      // These are paths mentioned in edits, not a claim that a patch succeeded.
+      const input = typeof p.input === 'string' ? p.input : ''
+      for (const match of input.matchAll(/^\*\*\* (?:Add|Delete|Update) File: (.{1,320})$/gm)) {
+        files.add(match[1])
+      }
+    }
+    if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
+  }
+  if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
+      turn.turn_id !== started || turn.model !== request.model ||
+      !limitError.test(end.payload.error?.message || '') ||
+      !Number.isFinite(Date.parse(end.timestamp)) ||
+      Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
+
+  const cwd = turn.cwd || meta.cwd
+  const prior = parent && await previousBrief(home, parent, cwd)
+  if (parent && !prior) return
+  if (prior) {
+    user.unshift(...prior.user)
+    progress.unshift(...prior.progress)
+    for (const name of prior.files) files.add(name)
+  }
+  if (!user.length) return
+  for (const item of [...user, ...progress]) item.source ??= meta.id
+  const brief = {
+    source: meta.id, cwd, rollout: file, parent, stoppedAt: end.timestamp,
+    user: user.length > 24 ? [user[0], ...user.slice(-23)] : user,
+    omittedMessages: (prior?.omittedMessages || 0) + Math.max(0, user.length - 24),
+    progress: progress.slice(-12), files: [...files].slice(0, 80), lastTool
+  }
+  return { brief, turn, version }
+}
+
+export function promptFor(id, briefFile) {
+  return '【Pirten 自动接续 ' + id + '】上次达到百次上限。请先用 UTF-8 读取交接文件「' + briefFile +
+    '」。按 user 中的原始要求和后续修正继续工作。progress 是历史进度，files 是曾尝试编辑的路径。' +
+    '先核对工作区和最后操作结果，必要时按 rollout 和行号查缺失的原文或附件。' +
+    '保留已有修改，避免重复提交、发送或部署。沿用原授权范围，若任务已完成则直接报告结果。'
+}

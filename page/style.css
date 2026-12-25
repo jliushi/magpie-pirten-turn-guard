@@ -1,0 +1,26 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light dark;
+  font: 15px/1.65 Inter, "Microsoft YaHei UI", sans-serif;
+  --ink: light-dark(#192527, #e3eeef);
+  --muted: light-dark(#566569, #aababe);
+  --line: light-dark(#d7e0df, #384649);
+  --accent: light-dark(#007969, #5ad9c0);
+}
+body { margin: 0; color: var(--ink); background: light-dark(#fafbfb, #161a1c) }
+main { margin: 0 auto; max-width: 720px; padding: clamp(18px, 6vw, 56px) }
+h1 { font-size: 24px; line-height: 1.35; margin: 0 }
+p { color: var(--muted); margin: 10px 0 22px }
+fieldset { margin: 0; padding: 0 18px; border: 1px solid var(--line); border-radius: 12px; min-width: 0 }
+label { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 0 }
+label + label { border-top: 1px solid var(--line) }
+input, select, summary { cursor: pointer }
+select { padding: 5px 10px; font: inherit; border-radius: 6px; border: 1px solid var(--line); color: inherit; background: transparent }
+option { background: Canvas }
+input { margin: 0; appearance: none; width: 42px; height: 24px; border-radius: 20px; background: var(--muted); padding: 3px; flex: none }
+input::before { display: block; content: ""; width: 18px; height: 18px; background: Canvas; border-radius: 50% }
+input:checked { background: var(--accent) }
+input:checked::before { transform: translateX(18px) }
+output { display: block; min-height: 42px; font-size: 13px; color: var(--muted); padding: 6px 0 }
+summary { color: var(--accent) }
+details p { font-size: 14px; margin: 10px 0 }

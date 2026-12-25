@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Pirten百轮守护</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="_magpie/bridge.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>Pirten百轮守护</h1>
+    <p>当 Pirten 提示已达 100 次上限，自动在原目录用同一模型继续任务。</p>
+    <fieldset disabled>
+      <label>
+        <span>自动接续 Codex 会话</span>
+        <input id="enabled" type="checkbox" role="switch">
+      </label>
+      <label>
+        <span>新会话打开位置</span>
+        <select id="tabMode">
+          <option value="same">当前标签页</option>
+          <option value="new">新标签页</option>
+        </select>
+      </label>
+      <label>
+        <span>报错后等待</span>
+        <select id="delay">
+          <option value="3">3 秒</option>
+          <option value="5">5 秒</option>
+          <option value="10">10 秒</option>
+          <option value="30">30 秒</option>
+        </select>
+      </label>
+    </fieldset>
+    <output role="status"></output>
+    <details>
+      <summary>新会话会接到哪些内容？</summary>
+      <p>选择当前标签页时，插件会用 <code>/new</code> 打开新会话。找不到原终端时，会改用新标签页。</p>
+      <p>原任务、后续要求、最近进度、涉及的文件和最后一次操作的位置。新会话可以按行号回查原记录。</p>
+      <p>交接文件保存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。每条旧会话自动接续一次。</p>
+    </details>
+  </main>
+</body>
+</html>
