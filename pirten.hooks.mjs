@@ -99,13 +99,13 @@ function stop() {
 }
 
 export function onRequest(_body, ctx) {
-  if (ctx.options?.enabled === false) {
+  if (process.platform !== 'win32' || ctx.protocol !== 'responses') return
+  if (ctx.options?.enabled === false || !ctx.options?.provider) {
     provider = undefined
     stop()
     return
   }
-  if (process.platform !== 'win32' || ctx.protocol !== 'responses') return
-  provider = ctx.options?.provider || 'pirten'
+  provider = ctx.options.provider
   tabMode = ctx.options?.tabMode === 'new' ? 'new' : 'same'
   delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
   until = Date.now() + 180000

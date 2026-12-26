@@ -8,7 +8,7 @@ let options = {}
 
 function render() {
   enabled.checked = options.enabled !== false
-  provider.value = options.provider || 'pirten'
+  provider.value = options.provider || ''
   delay.value = String(options.delaySeconds || 3)
   tabMode.value = options.tabMode === 'new' ? 'new' : 'same'
   provider.disabled = !enabled.checked
@@ -17,11 +17,11 @@ function render() {
 }
 
 function showProviders(list) {
-  const choices = new Map([['pirten', 'Pirten']])
+  const choices = new Map([['', '请选择供应商']])
   for (const item of list) {
     if (typeof item?.id !== 'string' || !/^[a-z0-9][\w.-]*$/i.test(item.id)) continue
     const name = typeof item.name === 'string' ? item.name.trim() : ''
-    choices.set(item.id, name && name !== item.id ? `${name}（${item.id}）` : (choices.get(item.id) || item.id))
+    choices.set(item.id, name && name !== item.id ? `${name}（${item.id}）` : item.id)
   }
   if (options.provider && !choices.has(options.provider)) choices.set(options.provider, options.provider)
   provider.replaceChildren(...Array.from(choices, ([id, name]) => new Option(name, id)))

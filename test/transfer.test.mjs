@@ -15,7 +15,7 @@ const row = {
   model: 'gpt-6.3-astra', provider: 'pirten', ep: '/v1/responses',
   status: 400, upstream_status: 400, client_ip: '127.0.0.1'
 }
-const request = candidate(row, +time)
+const request = candidate(row, +time, row.provider)
 const limit = 'pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）'
 const record = (type, payload) => JSON.stringify({timestamp: time, type, payload}) + '\n'
 const user = text => record('response_item', {type: 'message', role: 'user', content: [{type: 'input_text', text}]})
@@ -46,13 +46,16 @@ async function fixture(t, model = request.model) {
   return {home, file, log, turn}
 }
 
-test('Only recent local Codex Pirten rejections qualify', () => {
+test('Only recent local Codex rejections from the selected supplier qualify', () => {
   assert.equal(request.id, id)
+  assert.equal(candidate(row, +time), undefined)
+  assert.equal(candidate(row, +time, ''), undefined)
+  assert.equal(candidate(row, +time, '我的供应商'), undefined)
   for (const patch of [{agent:'other'}, {provider:'other'}, {status:200}, {upstream_status:429},
     {ep:'/v1/responses/compact'}, {session:'invalid'}, {client_ip:'192.0.2.1'}, {native_session:'child'}]) {
-    assert.equal(candidate({...row, ...patch}, +time), undefined)
+    assert.equal(candidate({...row, ...patch}, +time, row.provider), undefined)
   }
-  assert.equal(candidate(row, +time + 61000), undefined)
+  assert.equal(candidate(row, +time + 61000, row.provider), undefined)
 })
 
 test('Start at EOF, handle split writes, ignore success and malformed records', async t => {
@@ -63,11 +66,11 @@ test('Start at EOF, handle split writes, ignore success and malformed records', 
   const found = []
   const read = followUsage(file, event => found.push(event))
   await appendFile(file, 'bad pirten\n' + JSON.stringify({...row, status:200}) + '\n' + line.slice(0, 30))
-  await read(+time)
+  await read(+time, row.provider)
   assert.deepEqual(found, [])
   await appendFile(file, line.slice(30))
-  await read(+time)
-  await read(+time)
+  await read(+time, row.provider)
+  await read(+time, row.provider)
   assert.deepEqual(found, [request])
 })
 
@@ -76,7 +79,7 @@ test('Selected supplier can hand off its own model or the original routing group
     const {home, file, log} = await fixture(t, model)
     const usage = path.join(home, 'usage.jsonl')
     const rejected = {...row, provider: 'alternate', req: model}
-    assert.equal(candidate(rejected, +time), undefined)
+    assert.equal(candidate(rejected, +time, row.provider), undefined)
     assert.equal(candidate({...rejected, req: 'alternate;bad/model'}, +time, 'alternate'), undefined)
     await writeFile(usage, '')
     const found = []

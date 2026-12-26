@@ -20,8 +20,8 @@ export function isModelRoute(model) {
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
-export function candidate(row, now, provider = 'pirten') {
-  if (!isLocalCodexUsage(row) || row.provider !== provider ||
+export function candidate(row, now, provider) {
+  if (!provider || !isLocalCodexUsage(row) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400 || row.ep !== '/v1/responses') return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
