@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · 多供应商 Codex CLI 会话质量检查、缺项提醒与百次自动接续。",
@@ -9,7 +9,7 @@
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "handoff.mjs", "launch.mjs", "monitor.mjs", "quality.mjs", "same_tab.py", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "handoff.mjs", "launch.mjs", "monitor.mjs", "quality.mjs", "same_tab.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
@@ -22,7 +22,7 @@
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
-      "file": "page/providers.html"
+      "file": "page/index.html"
     }
   },
   "scripts": { "test": "node --test test/*.test.mjs" }
