@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>检查 Codex CLI 的提问、回复和工具使用情况，达到百次上限后接续任务。</p>
+    <p>在后台记录 Codex CLI 会话进度，达到百次上限后自动接续。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -20,12 +20,8 @@
         <button id="retry-providers" type="button" hidden>重新读取</button>
       </section>
       <label>
-        <span>检查会话质量</span>
+        <span>后台记录会话进度</span>
         <input id="quality" type="checkbox" role="switch">
-      </label>
-      <label>
-        <span>缺项和中断时通知我</span>
-        <input id="alerts" type="checkbox" role="switch">
       </label>
       <label>
         <span>自动接续 Codex 会话</span>
@@ -73,7 +69,7 @@
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>
-      <p>选择当前标签页时，插件会用 <code>/new</code> 打开新会话。找不到原终端时，会改用新标签页。</p>
+      <p>选择当前标签页时，插件会等原终端空闲，再用 <code>/new</code> 接续。原终端已关闭、正在输入或已收到新指令时，取消本次接续。</p>
       <p>原任务、后续要求、最近进度、涉及的文件和最后一次操作的位置。新会话可以按行号回查原记录。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>

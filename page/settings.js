@@ -1,7 +1,6 @@
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const quality = document.querySelector('#quality')
-const alerts = document.querySelector('#alerts')
 const filter = document.querySelector('#filter')
 const providers = document.querySelector('#providers')
 const providerStatus = document.querySelector('#provider-status')
@@ -20,8 +19,6 @@ function selected() {
 function render() {
   enabled.checked = options.enabled !== false
   quality.checked = options.quality !== false
-  alerts.checked = options.alerts !== false
-  alerts.disabled = !quality.checked
   delay.value = String(options.delaySeconds || 3)
   tabMode.value = options.tabMode === 'new' ? 'new' : 'same'
   tabMode.disabled = !enabled.checked
@@ -78,7 +75,8 @@ async function loadProviders() {
 async function init() {
   try {
     await magpie.ready
-    options = await magpie.options.get() || {}
+    options = { ...await magpie.options.get() }
+    delete options.alerts
     render()
     fields.disabled = false
     await loadProviders()
@@ -107,7 +105,7 @@ async function save(next) {
 }
 
 fields.addEventListener('change', () => {
-  save({ ...options, enabled: enabled.checked, quality: quality.checked, alerts: alerts.checked,
+  save({ ...options, enabled: enabled.checked, quality: quality.checked,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })
 })
 retryProviders.addEventListener('click', loadProviders)
@@ -184,9 +182,6 @@ function renderSessions() {
   if (aux.length) {
     const summary = aux.map(row => row.provider + (row.kind === 'thread_title' ? ' 标题 ' : ' 记忆 ') + row.count + ' 次')
     background.append(element('small', '已分开统计后台请求 · ' + summary.join(' · ')))
-    if (aux.some(row => row.kind === 'memory_consolidation')) {
-      background.append(element('p','后台记忆曾使用所选供应商，可在 Magpie 的 Codex 记忆设置中单独指定其他模型。'))
-    }
   }
   for (const row of list) {
     const item = sessionRow(row)

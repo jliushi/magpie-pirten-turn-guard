@@ -47,7 +47,7 @@ export function openTerminal(turn, brief, file) {
 
 function switchTab(turn, brief, saved) {
   const python = path.join(process.env.SystemRoot, 'py.exe')
-  if (!existsSync(python)) return Promise.resolve(10)
+  if (!existsSync(python)) return Promise.resolve(11)
   const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
   const args = ['-3', '-I', '-B', helper, saved, turn.model, promptFor(brief.source, saved)]
   return new Promise((resolve, reject) => {
@@ -61,9 +61,10 @@ export async function launchHandoff(turn, brief, file, mode, same = switchTab, s
   if (mode !== 'new') {
     const code = await same(turn, brief, file)
     if (code === 0) return 'same-tab'
-    if (code === 11) return 'busy'
-    // Only fall back when we know no input was sent to the original tab.
-    if (code !== 10) throw new Error('same-tab-incomplete')
+    // A closed terminal and a temporarily unavailable one look alike.
+    // Only an explicit new-tab preference permits opening another window.
+    if (code === 10 || code === 11) return 'busy'
+    throw new Error('same-tab-incomplete')
   }
   await separate(turn, brief, file)
   return 'new-tab'

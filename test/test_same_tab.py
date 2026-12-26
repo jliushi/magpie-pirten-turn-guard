@@ -73,6 +73,17 @@ class TerminalReplay(unittest.TestCase):
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
 
+    def test_user_input_takes_priority_during_handoff(self):
+        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.BUSY)
+        self.assertEqual(self.sent, [])
+        current = Mock(side_effect=[True, False])
+        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", current), tab.INCOMPLETE)
+        self.assertEqual(self.sent, ["/new"])
+
+    def test_alternate_limit_message(self):
+        frame = (2, ["■ 当前会话已达 100 轮上限，请新开会话继续", EMPTY], ["", MODEL])
+        self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))
+
     def test_rotating_footer_and_cursor_below_picker(self):
         frame = (2, [ERROR, "", EMPTY], ["", "  workbuddy 森果莲 Credits 100% Extra credits 25%"])
         self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))

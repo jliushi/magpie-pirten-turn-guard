@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
 import { transfer } from './launch.mjs'
-import { createMonitor, notify, publish } from './monitor.mjs'
+import { createMonitor, publish } from './monitor.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -105,9 +105,15 @@ function stop() {
 
 export function onRequest(_body, ctx) {
   if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
+  // A new turn takes priority over a delayed transfer, even if the new turn
+  // goes to a different model and hasn't appeared in the usage log yet.
+  if (ctx.session && !ctx.kind && pending.has(ctx.session)) {
+    clearTimeout(pending.get(ctx.session))
+    pending.delete(ctx.session)
+  }
   const providers = selectedProviders(ctx.options)
   const quality = ctx.options?.quality !== false
-  settings = { providers, enabled:ctx.options?.enabled !== false, alerts:ctx.options?.alerts !== false }
+  settings = { providers, enabled:ctx.options?.enabled !== false }
   if (!providers.size || (!settings.enabled && !quality)) {
     stop()
     return
@@ -121,9 +127,7 @@ export function onRequest(_body, ctx) {
   current = key
   try {
     const offset = statSync(usage).size
-    const monitor = quality && createMonitor(home, providers, (title, message) => {
-      if (settings.alerts && current === key) notify(title, message)
-    })
+    const monitor = quality && createMonitor(home, providers)
     const readNew = followUsage(usage, schedule, scheduleCleanup, monitor?.add, offset)
     let busy = false
     let initial = true

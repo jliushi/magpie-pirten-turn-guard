@@ -5,7 +5,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { selectedProviders } from '../handoff.mjs'
 import { acceptUsage, newIndex, recordEvent, summarize, updateIndex } from '../quality.mjs'
-import { createMonitor, publish, reminder } from '../monitor.mjs'
+import { createMonitor, publish } from '../monitor.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
 
 const now = new Date(2026, 0, 1, 12).getTime()
@@ -80,15 +80,14 @@ test('a complete session, near limit, hard limit and rate limit are distinct', (
 
 test('split UTF-8 writes, missing definitions, duplicate gateway rows, late task completion', async t => {
   const {home,file} = await fixture(t,[meta,ask('PRIVATE'),reply(1)])
-  const notifications = []
-  const monitor = createMonitor(home,providers,(...args) => notifications.push(args))
+  const monitor = createMonitor(home,providers)
   const r = row(1,{up_parts:{system:5}})
   monitor.add(r,now)
   monitor.add(r,now)
   const view = (await monitor.refresh(now)).sessions[0]
   assert.equal(view.replies,1)
   assert.equal(view.tools,false)
-  assert.ok(reminder(view))
+  assert.equal(view.state,'working')
   const tail = Buffer.from(lines([ask('再核对'),reply(2),done]))
   const split = tail.indexOf('再')+1
   await appendFile(file,tail.subarray(0,split))
@@ -102,16 +101,15 @@ test('split UTF-8 writes, missing definitions, duplicate gateway rows, late task
   const data = await readFile(path.join(home,'session-data.js'),'utf8')
   assert.equal(data.includes('PRIVATE'),false)
   assert.equal(data.includes(home),false)
-  assert.equal(notifications.length,2)
   assert.equal(await monitor.refresh(now+3000),undefined)
 })
 
-test('historical seed never notifies or launches, only new selected main rejections may trigger handoff', async t => {
+test('only new selected main rejections may trigger handoff', async t => {
   const {home} = await fixture(t,[meta,ask('A'),reply(1),done])
   const usageFile = path.join(home,'usage.jsonl')
   const rejected = row(2,{status:400,upstream_status:400})
   await writeFile(usageFile,lines([row(1),rejected,row(3,{kind:'memory_consolidation'}),row(4,{kind:'thread_title'})]))
-  const monitor = createMonitor(home,providers,()=>assert.fail('notification on seed'))
+  const monitor = createMonitor(home,providers)
   const launches = []
   const read = followUsage(usageFile,r=>launches.push(r),undefined,monitor.add)
   await monitor.seed(usageFile,now)
@@ -128,7 +126,7 @@ test('a non-CLI rollout is excluded even if Magpie labels it codex', async t => 
   const {home} = await fixture(t,[{...meta,payload:{...meta.payload,source:'vscode'}},ask('A'),reply(1)])
   const index = await updateIndex(home,newIndex(id))
   assert.equal(summarize(index,[usage(1)]),undefined)
-  const monitor = createMonitor(home,providers,()=>assert.fail('non-CLI alert'))
+  const monitor = createMonitor(home,providers)
   monitor.add(row(2,{kind:'memory_consolidation'}),now)
   monitor.add(row(1),now)
   const snapshot = await monitor.refresh(now)
@@ -136,33 +134,28 @@ test('a non-CLI rollout is excluded even if Magpie labels it codex', async t => 
   assert.deepEqual(snapshot.sessions,[])
 })
 
-test('provider changes isolate results, counts and alerts while a 429 retry succeeds', async t => {
+test('provider changes isolate results and counts while a 429 retry succeeds', async t => {
   const {home} = await fixture(t,[meta,ask('A'),call,reply(1),result,reply(2),done])
-  const alerts = []
-  const monitor = createMonitor(home,providers,(title, text) => alerts.push(text))
+  const monitor = createMonitor(home,providers)
   monitor.add(row(1),now,false)
   monitor.add(row(9,{provider:'other',status:429,t:new Date(now).toISOString()}),now)
   assert.equal((await monitor.refresh(now)).sessions[0].state,'limited')
-  assert.equal(alerts.length,0)
   monitor.add(row(2,{provider:'other',t:new Date(now+1000).toISOString()}),now+1000)
   const {sessions} = await monitor.refresh(now+1000)
   assert.deepEqual(sessions.map(x=>[x.provider,x.questions,x.replies,x.pairs]),
     [['other',0,1,0],['alias',1,1,0]])
-  assert.equal(alerts.length,1)
-  assert.equal(alerts[0].includes('限流'),false)
+  assert.equal(sessions[0].state,'missing')
   assert.equal(await monitor.refresh(now+15000),undefined)
 })
 
-test('failed prompts are not carried into a later user turn and memory warnings are deduplicated', async t => {
+test('failed prompts are not carried into a later user turn and memory stays separate', async t => {
   const {home} = await fixture(t,[meta,ask('no response'),{type:'event_msg',payload:{type:'turn_aborted'}},
     {type:'event_msg',payload:{type:'task_started'}},ask('resume'),reply(1),done])
-  const alerts = []
-  const monitor = createMonitor(home,providers,(title, text) => alerts.push(text))
+  const monitor = createMonitor(home,providers)
   monitor.add(row(1),now,false)
   for (const n of [2,3]) monitor.add(row(n,{kind:'memory_consolidation'}),now)
   const snapshot = await monitor.refresh(now)
   assert.equal(snapshot.sessions[0].questions,1)
   assert.equal(snapshot.sessions[0].replies,1)
   assert.equal(snapshot.background[0].count,2)
-  assert.equal(alerts.length,1)
 })

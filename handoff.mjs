@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
-const limitError = /本会话累计调用已达\s*100\s*次上限[，,]\s*请新开会话继续/
+const limitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 const seconds = 1000
 
@@ -166,7 +166,10 @@ export async function readHandoff(home, file, request) {
       if (!isCli(meta, request.id)) return
     }
     if (record.type === 'turn_context') turn = p
-    if (record.type === 'event_msg' && p.type === 'task_started') started = p.turn_id
+    if (record.type === 'event_msg') {
+      if (p.type === 'task_started') started = p.turn_id
+      if (p.type === 'turn_aborted' && (!p.turn_id || p.turn_id === started)) started = undefined
+    }
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
     if (parent && !recorded) recorded = recordedBrief(p, parent)

@@ -1,5 +1,4 @@
 import { open, rename, unlink, writeFile } from 'node:fs/promises'
-import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { acceptUsage, historyMs, newIndex, summarize, updateIndex } from './quality.mjs'
@@ -21,42 +20,16 @@ export async function publish(snapshot, dir = page) {
   }
 }
 
-export function notify(title, text) {
-  if (process.platform !== 'win32') return
-  const exe = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-  const script = [
-    'Add-Type -AssemblyName System.Windows.Forms',
-    '$icon = New-Object System.Windows.Forms.NotifyIcon',
-    '$icon.Icon = [System.Drawing.SystemIcons]::Information',
-    '$icon.Visible = $true',
-    'try { $icon.ShowBalloonTip(6000, $env:GUARD_TITLE, $env:GUARD_TEXT, [System.Windows.Forms.ToolTipIcon]::Info)',
-    'Start-Sleep -Seconds 7 } finally { $icon.Dispose() }'
-  ].join('\n')
-  const child = spawn(exe, ['-NoProfile','-NonInteractive','-Command',script],
-    { windowsHide:true, stdio:'ignore', env:{...process.env, GUARD_TITLE:title, GUARD_TEXT:text} })
-  child.on('error', () => console.warn('[pirten-handoff] notification-unavailable'))
-  child.unref()
-}
-
-export function reminder(row) {
-  if (row.state === 'near') return '已收到 ' + row.replies + ' 次回复，请及时核对剩余任务和交接进度。'
-  if (row.state === 'limited') return '供应商限流，请等额度恢复后继续原会话。'
-  if (row.state === 'interrupted') return '会话中断，请在原会话核对最后一步，再继续工作。'
-  if (row.state === 'missing') return row.gaps.join('，') + '。有后续需求时请在原会话继续。'
-  if (row.state === 'working' && row.replies && !row.tools) return '未检测到工具定义，请检查 Codex CLI 的工具设置。'
-}
-
-export function createMonitor(home, providers, send = notify) {
+export function createMonitor(home, providers) {
   const groups = new Map()
   const indexes = new Map()
   const dirty = new Set()
   const background = new Map()
   const pendingMemory = new Map()
   const views = new Map()
-  const notified = new Map()
   let changed = true
 
-  function recordBackground(entry, live) {
+  function recordBackground(entry) {
     const { provider, kind, time } = entry
     const key = provider + '/' + kind
     const item = background.get(key) || { provider, kind, time, count:0 }
@@ -64,10 +37,6 @@ export function createMonitor(home, providers, send = notify) {
     item.count++
     background.set(key, item)
     changed = true
-    if (live && kind === 'memory_consolidation' && !notified.has(key)) {
-      notified.set(key, time)
-      send('Pirten百轮守护 · ' + provider, '检测到后台记忆请求，请在 Magpie 的 Codex 记忆设置中选择其他模型。')
-    }
   }
 
   function add(row, now, live = true) {
@@ -76,10 +45,10 @@ export function createMonitor(home, providers, send = notify) {
     const {id, provider, kind, time} = entry
     if (kind) {
       if (entry.status !== 200) return
-      // Titles use a separate ID and never cause alerts. Memory work can use
+      // Titles use a separate ID. Memory work can use
       // a different provider from its parent, so check the actual CLI file.
-      if (kind === 'thread_title') recordBackground(entry, false)
-      else pendingMemory.set(entry.key || id + time, {entry, live})
+      if (kind === 'thread_title') recordBackground(entry)
+      else pendingMemory.set(entry.key || id + time, entry)
       return
     }
     const key = provider + '/' + id
@@ -89,6 +58,7 @@ export function createMonitor(home, providers, send = notify) {
     group.rows.set(identity, entry)
     group.time = Math.max(group.time || 0, time)
     group.live ||= live && now - time < 60000
+    group.followAt = 0
     group.retries = 0
     groups.set(key, group)
     dirty.add(key)
@@ -117,13 +87,21 @@ export function createMonitor(home, providers, send = notify) {
     }
   }
   async function refresh(now) {
+    // Esc can stop a long-running local tool without another gateway event.
+    // Follow just the active rollout until it ends or the usage watcher idles.
+    for (const [key, group] of groups) {
+      if (group.followAt && now >= group.followAt) {
+        group.followAt = 0
+        dirty.add(key)
+      }
+    }
     if (!dirty.size && !changed && !pendingMemory.size) return
-    for (const [key, {entry,live}] of pendingMemory) {
+    for (const [key, entry] of pendingMemory) {
       pendingMemory.delete(key)
       const id = entry.id
       try {
         if (!indexes.has(id)) indexes.set(id, await updateIndex(home, newIndex(id)))
-        if (indexes.get(id).cli) recordBackground(entry, live)
+        if (indexes.get(id).cli) recordBackground(entry)
       } catch (error) {
         if (error.code !== 'ENOENT') throw error
       }
@@ -133,7 +111,6 @@ export function createMonitor(home, providers, send = notify) {
       groups.delete(key)
       views.delete(key)
       dirty.delete(key)
-      notified.delete(key)
       changed = true
     }
     for (const key of [...dirty]) {
@@ -158,18 +135,11 @@ export function createMonitor(home, providers, send = notify) {
         changed = true
       }
       // File writes can arrive after the gateway event, particularly the final task_complete.
-      if (group.live && ['waiting','working'].includes(view.state) && ++group.retries < 20) dirty.add(key)
-      const message = reminder(view)
-      const retrying = ['interrupted','limited'].includes(view.state) && now - view.time <= 10000
-      if (group.live && message && !retrying) {
-        const prior = notified.get(key)
-        if (!prior || prior.state !== view.state || now - prior.time > 600000) {
-          send('Pirten百轮守护 · ' + view.provider + ' · ' + id.slice(0,13), message)
-          notified.set(key, {state:view.state, time:now})
-        }
+      if (group.live && ['waiting','working'].includes(view.state)) {
+        if (++group.retries < 20) dirty.add(key)
+        else if (view.state === 'working') group.followAt = now + 5000
       }
-      if (group.live && retrying) dirty.add(key)
-      if (!dirty.has(key)) group.live = false
+      if (!dirty.has(key) && !group.followAt) group.live = false
     }
     if (!changed) return
     changed = false

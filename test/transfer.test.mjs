@@ -128,6 +128,7 @@ test('Ordinary failure, interruption, later activity, other model and subagent d
   for (const content of [
     log + ended('HTTP 400'), log + ended(''), log + ended(limit) + started,
     log + record('event_msg', {type:'turn_aborted'}), log.replace('codex-tui','other') + ended(limit),
+    log + record('event_msg', {type:'turn_aborted', turn_id:'task'}) + ended(limit),
     log.replace('pirten/gpt','other/gpt') + ended(limit), log.replace('"cli"', '"agent"') + ended(limit)
   ]) {
     await writeFile(file, content)
@@ -161,15 +162,15 @@ test('Use current tab by default. Never duplicate an in-progress switch or overw
   assert.equal(await transfer(home, request, current(0)), 'duplicate')
 })
 
-test('Explicit new-tab mode and unavailable console both use the previous launcher', async t => {
+test('Only explicit new-tab mode can start another terminal after the original closes', async t => {
   const {home, turn} = await fixture(t)
   const brief = {source: id, cwd: home}
   let count = 0
   const separate = () => { count++ }
   const unexpected = () => assert.fail('unexpected switch')
   assert.equal(await launchHandoff(turn, brief, 'brief.json', 'new', unexpected, separate), 'new-tab')
-  assert.equal(await launchHandoff(turn, brief, 'brief.json', 'same', () => 10, separate), 'new-tab')
-  assert.equal(count, 2)
+  assert.equal(await launchHandoff(turn, brief, 'brief.json', 'same', () => 10, separate), 'busy')
+  assert.equal(count, 1)
 })
 
 test('Only a full read followed by model activity deletes the brief, and the chain continues', async t => {

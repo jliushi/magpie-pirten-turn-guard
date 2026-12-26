@@ -109,7 +109,10 @@ def composer_matches(frame, model, expected=None, check_error=False):
             return False
         if check_error:
             history = "".join("".join(rows[-19:-1]).split())
-            return "本会话累计调用已达100次上限,请新开会话继续" in history.replace("，", ",")
+            return any(error in history.replace("，", ",") for error in (
+                "本会话累计调用已达100次上限,请新开会话继续",
+                "当前会话已达100轮上限,请新开会话继续",
+            ))
         return True
     start = next((i for i in reversed(range(len(rows))) if rows[i].startswith("› ")), None)
     if start is None:
@@ -185,10 +188,12 @@ def wait_for(check, seconds):
     return None
 
 
-def switch(pid, locks, model, prompt):
+def switch(pid, locks, model, prompt, still_current=lambda: True):
     before = set(locks.glob("*.lock"))
+    if not still_current():
+        return BUSY
     send(pid, "/new")
-    if not wait_for(lambda: composer(pid, model, "/new"), 5):
+    if not wait_for(lambda: composer(pid, model, "/new"), 5) or not still_current():
         return INCOMPLETE
     send(pid, "\r")
     confirmed = False
@@ -245,7 +250,15 @@ def main(saved, model, prompt):
     try:
         if not ready_to_switch(pid, model, rollout, version):
             return BUSY
-        return switch(pid, locks, model, prompt)
+
+        def still_current():
+            return (
+                attached(pid)
+                and codex_owner(locks / (sid + ".lock")) == pid
+                and rollout.stat().st_mtime_ns == version
+            )
+
+        return switch(pid, locks, model, prompt, still_current)
     finally:
         kernel.FreeConsole()
 
