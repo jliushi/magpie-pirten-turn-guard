@@ -82,29 +82,33 @@ def screen():
         buf = ct.create_unicode_buffer(width + 2)
         n = w.DWORD()
         rows = []
-        top = max(info.window[1], info.cursor.y - 18)
-        for y in range(top, min(info.cursor.y + 5, info.window[3] + 1)):
+        # A picker hides the cursor and can leave it above or below the menu.
+        top = max(info.window[1], info.window[3] - 36)
+        for y in range(top, info.window[3] + 1):
             if not kernel.ReadConsoleOutputCharacterW(handle, buf, width, Coord(0, y), ct.byref(n)):
                 raise ct.WinError(ct.get_last_error())
             rows.append(buf[:n.value].rstrip())
-        return info.cursor.x, rows[:info.cursor.y - top + 1], rows[info.cursor.y - top + 1:]
+        split = max(0, info.cursor.y - top + 1)
+        return info.cursor.x, rows[:split], rows[split:]
     finally:
         kernel.CloseHandle(handle)
 
 
-def composer(pid, model, expected=None, check_error=False):
-    if not attached(pid):
+def composer_matches(frame, model, expected=None, check_error=False):
+    x, rows, footer = frame
+    # Only a model label at the start of a status row identifies the model.
+    # Quota text, shortcuts and directory names may also contain slashes.
+    if not rows or any(line.strip() for line in footer[4:]):
         return False
-    x, rows, footer = screen()
-    # Codex rotates the footer between model, plan and shortcuts, sometimes hiding it.
-    visible_model = re.search(r"\b[\w.-]+/[\w.-]+", " ".join(footer))
-    if not rows or (visible_model and visible_model.group(0) != model):
-        return False
+    for line in footer:
+        label = re.match(r"^\s*(?:→\s*)?([\w.-]+/[\w.-]+)(?=\s|$)", line)
+        if label and label[1] != model and not label[1][0].isdigit():
+            return False
     if expected is None:
-        if x != 2 or rows[-1] != "› Ask Codex to do anything":
+        if x != 2 or rows[-1].strip() != "› Ask Codex to do anything":
             return False
         if check_error:
-            history = "".join("".join(rows[:-1]).split())
+            history = "".join("".join(rows[-19:-1]).split())
             return "pirten:本会话累计调用已达100次上限" in history
         return True
     start = next((i for i in reversed(range(len(rows))) if rows[i].startswith("› ")), None)
@@ -112,6 +116,43 @@ def composer(pid, model, expected=None, check_error=False):
         return False
     rendered = "".join(rows[start:])[2:]
     return "".join(rendered.split()) == "".join(expected.split())
+
+
+def composer(pid, model, expected=None):
+    return attached(pid) and composer_matches(screen(), model, expected)
+
+
+def current_worktree_selected(frame):
+    """Only confirm the specific /new picker with the current directory highlighted."""
+    _, rows, footer = frame
+    lines = [" ".join(row.split()) for row in (rows + footer)[-14:] if row.strip()]
+    if len(lines) < 4 or not re.fullmatch(r"enter\s*select\s*[·•]?\s*esc\s*back", lines[-1], re.I):
+        return False
+    question = "Where should the new conversation run?"
+    if question not in lines:
+        return False
+    choices = lines[lines.index(question) + 1:-1]
+    return (
+        len(choices) >= 2
+        and re.match(r"^›\s*1\.\s*Use current Git worktree(?: |$)", choices[0]) is not None
+        and any(line.startswith("2. Create new Git worktree") for line in choices[1:])
+    )
+
+
+def ready_to_switch(pid, model, rollout, version):
+    # A background terminal can lag behind the completed Codex log entry.
+    # Recheck the same error without submitting any message or retrying the API.
+    deadline = time.monotonic() + 30
+    stable = False
+    while time.monotonic() < deadline:
+        if not attached(pid) or rollout.stat().st_mtime_ns != version:
+            return False
+        ready = composer_matches(screen(), model, check_error=True)
+        if ready and stable:
+            return True
+        stable = ready
+        time.sleep(0.2)
+    return False
 
 
 def send(pid, text):
@@ -147,22 +188,33 @@ def wait_for(check, seconds):
 def switch(pid, locks, model, prompt):
     before = set(locks.glob("*.lock"))
     send(pid, "/new")
-    if not wait_for(lambda: composer(pid, model, "/new"), 2):
+    if not wait_for(lambda: composer(pid, model, "/new"), 5):
         return INCOMPLETE
     send(pid, "\r")
+    confirmed = False
 
     def new_thread():
+        nonlocal confirmed
+        if not attached(pid):
+            return None
         created = set(locks.glob("*.lock")) - before
         owned = [p for p in created if UUID.fullmatch(p.stem) and codex_owner(p) == pid]
-        return owned[0] if len(owned) == 1 else None
+        if owned:
+            return owned[0] if len(owned) == 1 else None
+        if not confirmed and current_worktree_selected(screen()):
+            time.sleep(0.15)
+            if attached(pid) and current_worktree_selected(screen()):
+                send(pid, "\r")
+                confirmed = True
+        return None
 
-    new_lock = wait_for(new_thread, 10)
-    if not new_lock or not wait_for(lambda: composer(pid, model), 6):
+    new_lock = wait_for(new_thread, 20)
+    if not new_lock or not wait_for(lambda: composer(pid, model), 10):
         return INCOMPLETE
     if codex_owner(new_lock) != pid or not composer(pid, model):
         return INCOMPLETE
     send(pid, prompt)
-    if not wait_for(lambda: composer(pid, model, prompt), 3):
+    if not wait_for(lambda: composer(pid, model, prompt), 6):
         return INCOMPLETE
     # Let Codex finish detecting a paste before sending Enter.
     time.sleep(0.25)
@@ -191,7 +243,7 @@ def main(saved, model, prompt):
     if not kernel.AttachConsole(pid):
         return UNAVAILABLE
     try:
-        if not composer(pid, model, check_error=True) or rollout.stat().st_mtime_ns != version:
+        if not ready_to_switch(pid, model, rollout, version):
             return BUSY
         return switch(pid, locks, model, prompt)
     finally:

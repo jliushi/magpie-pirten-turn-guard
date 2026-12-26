@@ -2,7 +2,7 @@ import { statSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate } from './handoff.mjs'
+import { candidate, cleanupReadBrief } from './handoff.mjs'
 import { transfer } from './launch.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
@@ -15,7 +15,7 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume) {
+export function followUsage(file, consume, onSuccess) {
   let offset = statSync(file).size
   let fragment = Buffer.alloc(0)
   return async function readNew(now) {
@@ -39,6 +39,10 @@ export function followUsage(file, consume) {
         try { row = JSON.parse(line) } catch { continue }
         const request = candidate(row, now)
         if (request) consume(request)
+        if (row.provider === 'pirten' && row.agent === 'codex' && row.status === 200 &&
+            row.session && (!row.native_session || row.native_session === row.session)) {
+          onSuccess?.(row.session)
+        }
       }
     } finally {
       await handle.close()
@@ -48,6 +52,27 @@ export function followUsage(file, consume) {
 
 let timer, until, delay, tabMode
 const pending = new Map()
+const checked = new Set()
+const cleaning = new Map()
+
+function scheduleCleanup(reader) {
+  if (checked.has(reader) || cleaning.has(reader)) return
+  // The gateway can finish slightly before Codex flushes its usage record.
+  const task = setTimeout(async () => {
+    try {
+      const result = await cleanupReadBrief(home, reader)
+      if (result !== 'waiting') {
+        if (checked.size >= 256) checked.delete(checked.values().next().value)
+        checked.add(reader)
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') logError(error)
+    } finally {
+      cleaning.delete(reader)
+    }
+  }, 1500)
+  cleaning.set(reader, task)
+}
 
 function schedule(request) {
   clearTimeout(pending.get(request.id))
@@ -68,6 +93,8 @@ function stop() {
   timer = undefined
   for (const task of pending.values()) clearTimeout(task)
   pending.clear()
+  for (const task of cleaning.values()) clearTimeout(task)
+  cleaning.clear()
 }
 
 export function onRequest(_body, ctx) {
@@ -81,7 +108,7 @@ export function onRequest(_body, ctx) {
   until = Date.now() + 180000
   if (timer) return
   try {
-    const readNew = followUsage(usage, schedule)
+    const readNew = followUsage(usage, schedule, scheduleCleanup)
     let busy = false
     timer = setInterval(async () => {
       if (busy) return

@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs'
-import { readFile, readdir, stat } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { lstat, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 
@@ -42,18 +43,99 @@ function clip(text, max, line) {
   return text.slice(0, max / 2) + '\n…中间内容见原记录第 ' + line + ' 行…\n' + text.slice(-max / 2)
 }
 
-async function previousBrief(home, id, cwd) {
+// A complete copy in the receiving session's existing tool result can be used
+// for the next handoff. Keep only its digest in the duplicate-launch guard.
+function recordedBrief(item, source) {
+  if (!['custom_tool_call_output', 'function_call_output'].includes(item.type)) return
+  const text = Array.isArray(item.output) ? messageText({content: item.output}) : item.output
+  if (typeof text !== 'string') return
+  const output = text.replaceAll('\r\n', '\n')
+  const start = output.indexOf('{\n  "source": "' + source + '"')
+  if (start < 0) return
+  const end = output.indexOf('\n}', start)
+  if (end < 0) return
+  const body = output.slice(start, end + 2)
+  try {
+    const brief = JSON.parse(body)
+    if (brief.source === source && Array.isArray(brief.user) && Array.isArray(brief.progress)) return body
+  } catch {
+    // A truncated tool result may be followed by a complete second read.
+    return
+  }
+}
+
+function digest(text) {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+async function previousBrief(home, id, cwd, reader, recorded) {
   if (!sessionId.test(id)) return
-  const file = path.join(home, 'pirten-handoff', id, 'brief.json')
-  const prior = JSON.parse(await readFile(file, 'utf8'))
+  const folder = path.join(home, 'pirten-handoff', id)
+  let body
+  try {
+    body = await readFile(path.join(folder, 'brief.json'), 'utf8')
+  } catch (error) {
+    if (error.code !== 'ENOENT' || !recorded) throw error
+    const receipt = JSON.parse(await readFile(path.join(folder, 'launch.lock'), 'utf8'))
+    if (receipt.reader !== reader || receipt.digest !== digest(recorded)) return
+    body = recorded
+  }
+  const prior = JSON.parse(body)
   if (prior.source === id && prior.cwd === cwd) return prior
+}
+
+// Never remove the brief just because a tab opened or the prompt was submitted.
+// Wait for both the complete read and a subsequent model response in this thread.
+export async function cleanupReadBrief(home, reader) {
+  const file = await findRollout(home, reader)
+  if (!file) return 'waiting'
+  let meta, parent, recorded
+  const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
+  for await (const raw of lines) {
+    if (!raw.trim()) continue
+    let record
+    try { record = JSON.parse(raw) } catch { return 'waiting' }
+    const p = record.payload
+    if (record.type === 'session_meta') {
+      meta = p
+      if (meta.id !== reader || meta.source !== 'cli' || meta.originator !== 'codex-tui' ||
+          meta.model_provider !== 'magpie' || (meta.thread_source && meta.thread_source !== 'user')) return 'unrelated'
+    }
+    if (recorded && record.type === 'token_usage_record') {
+      const folder = path.join(home, 'pirten-handoff', parent)
+      const saved = path.join(folder, 'brief.json')
+      const lock = path.join(folder, 'launch.lock')
+      const brief = JSON.parse(recorded)
+      if (brief.source !== parent || brief.cwd !== meta.cwd) return 'unrelated'
+      try {
+        if (!(await lstat(path.dirname(folder))).isDirectory() || !(await lstat(folder)).isDirectory() ||
+            !(await lstat(lock)).isFile() || !(await lstat(saved)).isFile()) return 'unrelated'
+        if ((await readFile(saved, 'utf8')).trim() !== recorded) return 'waiting'
+        await writeFile(lock, JSON.stringify({reader, digest: digest(recorded)}))
+        await unlink(saved)
+      } catch (error) {
+        if (error.code === 'ENOENT') return 'absent'
+        throw error
+      }
+      return 'removed'
+    }
+    if (record.type !== 'response_item') continue
+    if (!parent && p.type === 'message' && p.role === 'user') {
+      const text = messageText(p)
+      if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
+      parent = text.match(handoffTag)?.[1]
+      if (!meta || !sessionId.test(parent) || parent === reader) return 'unrelated'
+    }
+    if (parent && !recorded) recorded = recordedBrief(p, parent)
+  }
+  return 'waiting'
 }
 
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   const version = await stat(file)
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
-  let meta, turn, started, end, parent, line = 0
+  let meta, turn, started, end, parent, recorded, line = 0
   const user = [], progress = [], files = new Set()
   let lastTool
   for await (const raw of lines) {
@@ -70,6 +152,7 @@ export async function readHandoff(home, file, request) {
     if (record.type === 'event_msg' && p.type === 'task_started') started = p.turn_id
     end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
     if (record.type !== 'response_item') continue
+    if (parent && !recorded) recorded = recordedBrief(p, parent)
     if (p.type === 'message' && p.role === 'user') {
       const text = messageText(p)
       if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
@@ -101,7 +184,7 @@ export async function readHandoff(home, file, request) {
       Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
 
   const cwd = turn.cwd || meta.cwd
-  const prior = parent && await previousBrief(home, parent, cwd)
+  const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
   if (prior) {
     user.unshift(...prior.user)

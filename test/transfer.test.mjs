@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, promptFor } from '../handoff.mjs'
+import { candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
 import { launchHandoff, terminalArgs, transfer } from '../launch.mjs'
 
@@ -142,4 +142,59 @@ test('Explicit new-tab mode and unavailable console both use the previous launch
   assert.equal(await launchHandoff(turn, brief, 'brief.json', 'new', unexpected, separate), 'new-tab')
   assert.equal(await launchHandoff(turn, brief, 'brief.json', 'same', () => 10, separate), 'new-tab')
   assert.equal(count, 2)
+})
+
+test('Only a full read followed by model activity deletes the brief, and the chain continues', async t => {
+  const {home, file, log} = await fixture(t)
+  let saved
+  await transfer(home, request, (turn, brief, path) => { saved = path })
+  const body = await readFile(saved, 'utf8')
+  const reader = id.slice(0, -1) + '8'
+  const next = file.replace(id, reader)
+  const start = log.replace(id, reader).replace(user('继续检查，不要推送'), user(promptFor(id, saved)))
+  const output = text => record('response_item', {
+    type:'custom_tool_call_output', call_id:'read',
+    output: [{type:'input_text', text:'Script completed'}, {type:'input_text', text:'Output:\r\n' + text + '\r\n'}]
+  })
+  const reply = record('token_usage_record', {})
+  await writeFile(next, start + output(body.slice(0, -12)) + reply)
+  assert.equal(await cleanupReadBrief(home, reader), 'waiting')
+  await appendFile(next, output(body.replaceAll('\n', '\r\n')))
+  assert.equal(await cleanupReadBrief(home, reader), 'waiting')
+  assert.equal(await readFile(saved, 'utf8'), body)
+  await appendFile(next, reply + user('新要求') + ended(limit))
+  const usage = path.join(home, 'usage.jsonl')
+  await writeFile(usage, '')
+  const successes = []
+  const poll = followUsage(usage, () => assert.fail('unexpected launch'), session => successes.push(session))
+  await appendFile(usage, JSON.stringify({...row, session:reader, native_session:reader, status:200, upstream_status:200}) + '\n')
+  await poll(+time)
+  assert.deepEqual(successes, [reader])
+  assert.equal(await cleanupReadBrief(home, reader), 'removed')
+  assert.equal(await cleanupReadBrief(home, reader), 'absent')
+  await assert.rejects(readFile(saved), {code:'ENOENT'})
+  assert.equal(await transfer(home, request, () => assert.fail('duplicate')), 'duplicate')
+  const receipt = JSON.parse(await readFile(path.join(path.dirname(saved), 'launch.lock'), 'utf8'))
+  assert.deepEqual(Object.keys(receipt), ['reader', 'digest'])
+  assert.equal(await transfer(home, {...request, id:reader}, (turn, brief) => {
+    assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '新要求'])
+  }), 'launched')
+})
+
+test('An unrelated conversation or a changed brief cannot trigger cleanup', async t => {
+  const {home, file, log} = await fixture(t)
+  let saved
+  await transfer(home, request, (turn, brief, path) => { saved = path })
+  const body = await readFile(saved, 'utf8')
+  const reader = id.slice(0, -1) + '9'
+  const next = file.replace(id, reader)
+  const read = record('response_item', {type:'function_call_output', output:body}) + record('token_usage_record', {})
+  const start = log.replace(id, reader)
+  await writeFile(next, start + read)
+  assert.equal(await cleanupReadBrief(home, reader), 'unrelated')
+  await writeFile(next, start.replace(user('继续检查，不要推送'), user(promptFor(id, saved))) + read)
+  const replacement = body.replace('继续检查', '稍后检查')
+  await writeFile(saved, replacement)
+  assert.equal(await cleanupReadBrief(home, reader), 'waiting')
+  assert.equal(await readFile(saved, 'utf8'), replacement)
 })
