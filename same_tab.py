@@ -1,10 +1,8 @@
-"""Send the branch question, then release the queued handoff to the same Codex TUI."""
+"""Submit a single handoff after Codex opens the new thread in the original worktree."""
 
 import ctypes as ct
-from datetime import datetime
 import json
 import re
-import subprocess
 import sys
 import time
 from ctypes import wintypes as w
@@ -191,85 +189,21 @@ def wait_for(check, seconds):
     return None
 
 
-def submit(pid, lock, model, text, current=lambda: True):
-    if codex_owner(lock) != pid or not composer(pid, model) or not current():
+def submit(pid, lock, model, text):
+    if codex_owner(lock) != pid or not composer(pid, model):
         return False
     send(pid, text)
     if not wait_for(lambda: composer(pid, model, text), 6):
         return False
     # Let Codex finish detecting a paste before sending Enter.
     time.sleep(0.25)
-    if codex_owner(lock) != pid or not composer(pid, model, text) or not current():
+    if codex_owner(lock) != pid or not composer(pid, model, text):
         return False
     send(pid, "\r")
     return True
 
 
-def branch_state(file, sid, model, question):
-    """Read only the fresh thread. Never treat a tool return as a finished turn."""
-    asked = False
-    turn_id = None
-    complete = False
-    with file.open("rb") as stream:
-        for line in stream:
-            if not line.endswith(b"\n"):
-                return "waiting"
-            event = json.loads(line)
-            data = event.get("payload") or {}
-            kind = data.get("type")
-            if event["type"] == "session_meta":
-                if data.get("id") != sid or data.get("originator") != "codex-tui":
-                    return "stop"
-            elif event["type"] == "turn_context" and data.get("model") != model:
-                return "stop"
-            elif event["type"] == "event_msg":
-                if kind == "turn_aborted" or (kind == "task_started" and turn_id):
-                    return "stop"
-                if kind == "task_started":
-                    turn_id = data.get("turn_id")
-                if kind == "task_complete":
-                    if not asked or not turn_id or turn_id != data.get("turn_id") or data.get("error"):
-                        return "stop"
-                    complete = True
-            elif event["type"] == "response_item" and kind == "message" and data.get("role") == "user":
-                text = "\n".join(part.get("text", "") for part in data.get("content", [])).strip()
-                if text.startswith(("# AGENTS.md instructions for ", "<environment_context>")):
-                    continue
-                if asked or text != question:
-                    return "stop"
-                asked = True
-    return "ready" if complete else "waiting"
-
-
-def queued_handoff(pid, lock, model, question, prompt):
-    sid = lock.stem
-    created = datetime.fromtimestamp(int(sid.replace("-", "")[:12], 16) / 1000)
-    folder = lock.parent.parent / "sessions" / created.strftime("%Y/%m/%d")
-    file = None
-    version = None
-    state = "waiting"
-    deadline = time.monotonic() + 300
-    while time.monotonic() < deadline and attached(pid) and lock.is_file():
-        if file is None:
-            file = next(folder.glob("rollout-*-" + sid + ".jsonl"), None)
-        if file is not None:
-            info = file.stat()
-            changed = (info.st_size, info.st_mtime_ns)
-            if version != changed:
-                version = changed
-                state = branch_state(file, sid, model, question)
-            if state == "stop":
-                return BUSY
-            if state == "ready" and composer(pid, model):
-                def current():
-                    return branch_state(file, sid, model, question) == "ready"
-
-                return 0 if submit(pid, lock, model, prompt, current) else BUSY
-        time.sleep(0.2)
-    return BUSY
-
-
-def switch(pid, locks, model, question, prompt, still_current=lambda: True):
+def switch(pid, locks, model, prompt, still_current=lambda: True):
     before = set(locks.glob("*.lock"))
     if not still_current():
         return BUSY
@@ -297,52 +231,20 @@ def switch(pid, locks, model, question, prompt, still_current=lambda: True):
     new_lock = wait_for(new_thread, 20)
     if not new_lock or not wait_for(lambda: composer(pid, model), 10):
         return INCOMPLETE
-    if not submit(pid, new_lock, model, question):
-        return INCOMPLETE
-    return queued_handoff(pid, new_lock, model, question, prompt)
+    return 0 if submit(pid, new_lock, model, prompt) else INCOMPLETE
 
 
-def new_tab(command, locks, model, question, prompt):
-    # Windows Terminal starts this helper in its new console. Codex inherits it.
-    # The CLI may run via node, so bind to the writer in this console only.
-    before = set(locks.glob("*.lock"))
-    child = subprocess.Popen([*command, question])
-
-    def owner():
-        for lock in set(locks.glob("*.lock")) - before:
-            if UUID.fullmatch(lock.stem):
-                pid = codex_owner(lock)
-                if pid and attached(pid):
-                    return pid, lock
-
-    try:
-        target = wait_for(lambda: owner() if child.poll() is None else False, 30)
-        if target:
-            queued_handoff(*target, model, question, prompt)
-    except (OSError, ValueError, KeyboardInterrupt):
-        # Leave the interactive Codex process in control if the queue was cancelled.
-        pass
-    while child.poll() is None:
-        try:
-            child.wait()
-        except KeyboardInterrupt:
-            continue
-    return child.returncode
-
-
-def main(saved, model, prompt, question, command):
+def main(saved, model, prompt):
     sid = saved.parent.name
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
-    if not prompt.startswith("【Pirten 自动接续 " + sid + "】") or any(c in prompt + question for c in "\r\n\x00"):
+    if not prompt.startswith("【Pirten 自动接续 " + sid + "】") or any(c in prompt for c in "\r\n\x00"):
         return BUSY
     brief = json.loads(saved.read_text(encoding="utf-8"))
     rollout = Path(brief["rollout"])
     if brief["source"] != sid or not rollout.name.endswith("-" + sid + ".jsonl"):
         return BUSY
     locks = saved.parents[2] / "thread-writer-locks"
-    if command:
-        return new_tab(command, locks, model, question, prompt)
     version = rollout.stat().st_mtime_ns
     pid = codex_owner(rollout)
     if not pid or codex_owner(locks / (sid + ".lock")) != pid:
@@ -361,10 +263,10 @@ def main(saved, model, prompt, question, command):
                 and rollout.stat().st_mtime_ns == version
             )
 
-        return switch(pid, locks, model, question, prompt, still_current)
+        return switch(pid, locks, model, prompt, still_current)
     finally:
         kernel.FreeConsole()
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:]))
+    sys.exit(main(Path(sys.argv[1]), sys.argv[2], sys.argv[3]))

@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>Codex CLI 触发百次调用或 250K 上下文上限后，先查询当前 Git 分支，再接续原任务。</p>
+    <p>Codex CLI 触发百次调用或 250K 上下文上限后，在原工作目录自动接续任务。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -48,7 +48,7 @@
     <details>
       <summary>新会话会接到哪些内容？</summary>
       <p>选择当前标签页时，插件会等原终端空闲，再用 <code>/new</code> 接续。原终端已关闭、正在输入或已收到新指令时，取消本次接续。</p>
-      <p>新会话先收到「查询当前git分支」。查询完成后，插件发送原交接提示，按交接文件里的要求和进度继续工作。</p>
+      <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，只发送一条交接提示，按原要求和进度继续工作。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>
   </main>

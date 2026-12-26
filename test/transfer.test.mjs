@@ -3,10 +3,11 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
+import { candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
 import { launchHandoff, terminalArgs, transfer } from '../launch.mjs'
 
+const branchPrompt = '查询当前git分支'
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
 const id = stamp.slice(0, 8) + '-' + stamp.slice(8) + '-7000-8000-000000000001'
@@ -126,9 +127,9 @@ test('Concurrent and repeated events produce one launch, with a local brief only
     assert.deepEqual(brief.files, ['main.ts'])
     assert.equal(brief.lastTool.resultLine, 9)
     const args = terminalArgs(turn, brief, file, ['codex.exe'])
-    const helper = args.findIndex(arg => arg.endsWith('same_tab.py'))
-    assert.ok(helper >= 0)
-    assert.deepEqual(args.slice(helper + 1, helper + 6), [file, turn.model, promptFor(id, file), branchPrompt, 'codex.exe'])
+    assert.equal(args[args.indexOf('-C') + 1], home)
+    assert.equal(args.at(-1), promptFor(id, file))
+    assert.equal(args.includes(branchPrompt), false)
     assert.equal(args.join(' ').includes('不要推送'), false)
     assert.ok(args.includes('workspace-write') && args.includes('on-request') && args.includes(request.model))
     assert.throws(() => terminalArgs(turn, {...brief, cwd:home+';x'}, file, ['codex.exe']))
@@ -165,6 +166,20 @@ test('Failed launch releases lock and the next handoff carries forward user requ
     assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '追加要求'])
   })
   assert.equal(result, 'launched')
+})
+
+test('native Codex context is omitted without dropping user text in the same record', async t => {
+  const {home, file, log} = await fixture(t)
+  const mixed = record('response_item', {type:'message', role:'user', content:[
+    {type:'input_text', text:'# AGENTS.md instructions for demo\nold rules'},
+    {type:'input_text', text:'<environment_context>old environment</environment_context>'},
+    {type:'input_text', text:'核对分支'}
+  ]})
+  await writeFile(file, log + mixed + user('<subagent_notification>old result</subagent_notification>') + ended(limit))
+  const status = await transfer(home, request, (turn, brief) => {
+    assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '核对分支'])
+  })
+  assert.equal(status, 'launched')
 })
 
 test('a branch question without an automatic handoff remains a user requirement', async t => {

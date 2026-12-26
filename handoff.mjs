@@ -8,7 +8,8 @@ const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12
 const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
-export const branchPrompt = '查询当前git分支'
+// Older releases sent a separate branch question before the handoff.
+const legacyBranchPrompt = '查询当前git分支'
 const seconds = 1000
 
 export function isLocalCodexUsage(row) {
@@ -57,6 +58,13 @@ export async function findRollout(home, id) {
 function messageText(item) {
   return item.content.filter(part => ['input_text', 'output_text', 'text'].includes(part.type))
     .map(part => part.text).join('\n').trim()
+}
+
+// Codex supplies fresh project instructions and environment for the new thread.
+// Filter individual parts so a real request in the same record survives.
+function userText(item) {
+  const context = /^(?:# AGENTS\.md instructions for |<environment_context>|<turn_aborted>|<subagent_notification>)/
+  return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
 }
 
 function clip(text, max, line) {
@@ -142,9 +150,9 @@ export async function cleanupReadBrief(home, reader) {
     }
     if (record.type !== 'response_item') continue
     if (!parent && p.type === 'message' && p.role === 'user') {
-      const text = messageText(p)
-      if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
-      if (first && text === branchPrompt) {
+      const text = userText(p)
+      if (!text && !p.content.some(part => part.type === 'input_image')) continue
+      if (first && text === legacyBranchPrompt) {
         first = false
         continue
       }
@@ -181,12 +189,11 @@ export async function readHandoff(home, file, request) {
     if (record.type !== 'response_item') continue
     if (parent && !recorded) recorded = recordedBrief(p, parent)
     if (p.type === 'message' && p.role === 'user') {
-      const text = messageText(p)
-      if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
+      const text = userText(p)
       const match = text.match(handoffTag)
       // Only discard the branch check when the following message proves
       // this is one of our handoffs. A standalone branch question is real work.
-      const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
+      const prefixed = user.length === 1 && user[0].text === legacyBranchPrompt && !user[0].images
       if (match && !parent && (!user.length || prefixed)) {
         if (prefixed) {
           user.length = 0
@@ -240,8 +247,7 @@ export async function readHandoff(home, file, request) {
 }
 
 export function promptFor(id, briefFile) {
-  return '【Pirten 自动接续 ' + id + '】上次触发会话上限。请先用 UTF-8 读取交接文件「' + briefFile +
-    '」。按 user 中的原始要求和后续修正继续工作。progress 是历史进度，files 是曾尝试编辑的路径。' +
-    '先核对工作区和最后操作结果，必要时按 rollout 和行号查缺失的原文或附件。' +
-    '保留已有修改，避免重复提交、发送或部署。沿用原授权范围，若任务已完成则直接报告结果。'
+  return '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「' + briefFile +
+    '」，核对工作区、分支和最后操作结果，按 user 中的要求和最新修正继续。' +
+    '保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。'
 }
