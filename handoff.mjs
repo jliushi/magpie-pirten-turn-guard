@@ -15,13 +15,23 @@ export function isLocalCodexUsage(row) {
     (!row.native_session || row.native_session === row.session)
 }
 
+export function isCli(meta, id) {
+  return meta?.id === id && meta.source === 'cli' && meta.originator === 'codex-tui' &&
+    meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
+}
+
+export function selectedProviders(options) {
+  const ids = Array.isArray(options?.providers) ? options.providers : [options?.provider]
+  return new Set(ids.filter(id => typeof id === 'string' && /^[a-z0-9][\w.-]*$/i.test(id)))
+}
+
 export function isModelRoute(model) {
   return typeof model === 'string' && /^[\w.-]+(?:\/[\w.-]+)+$/.test(model)
 }
 
 // Match the supplier that served the request and keep the model Codex asked for.
 export function candidate(row, now, provider) {
-  if (!provider || !isLocalCodexUsage(row) || row.provider !== provider ||
+  if (!provider || row?.kind || !isLocalCodexUsage(row) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400 || row.ep !== '/v1/responses') return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
@@ -107,8 +117,7 @@ export async function cleanupReadBrief(home, reader) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (meta.id !== reader || meta.source !== 'cli' || meta.originator !== 'codex-tui' ||
-          meta.model_provider !== 'magpie' || (meta.thread_source && meta.thread_source !== 'user')) return 'unrelated'
+      if (!isCli(meta, reader)) return 'unrelated'
     }
     if (recorded && record.type === 'token_usage_record') {
       const folder = path.join(home, 'pirten-handoff', parent)
@@ -154,8 +163,7 @@ export async function readHandoff(home, file, request) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (meta.id !== request.id || meta.source !== 'cli' || meta.originator !== 'codex-tui' ||
-          meta.model_provider !== 'magpie' || (meta.thread_source && meta.thread_source !== 'user')) return
+      if (!isCli(meta, request.id)) return
     }
     if (record.type === 'turn_context') turn = p
     if (record.type === 'event_msg' && p.type === 'task_started') started = p.turn_id

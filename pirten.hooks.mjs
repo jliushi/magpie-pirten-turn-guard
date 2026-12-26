@@ -2,8 +2,9 @@ import { statSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, isLocalCodexUsage } from './handoff.mjs'
+import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
 import { transfer } from './launch.mjs'
+import { createMonitor, notify, publish } from './monitor.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -15,8 +16,8 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess) {
-  let offset = statSync(file).size
+export function followUsage(file, consume, onSuccess, onRow, start = statSync(file).size) {
+  let offset = start
   let fragment = Buffer.alloc(0)
   return async function readNew(now, provider) {
     const handle = await open(file, 'r')
@@ -37,9 +38,12 @@ export function followUsage(file, consume, onSuccess) {
         if (!line.trim()) continue
         let row
         try { row = JSON.parse(line) } catch { continue }
-        const request = candidate(row, now, provider)
+        onRow?.(row, now)
+        const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
+        const request = candidate(row, now, selected)
         if (request) consume(request)
-        if (row?.status === 200 && isLocalCodexUsage(row)) {
+        // A routed handoff can finish reading its brief on a different provider.
+        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row)) {
           onSuccess?.(row.session)
         }
       }
@@ -49,7 +53,7 @@ export function followUsage(file, consume, onSuccess) {
   }
 }
 
-let timer, until, delay, tabMode, provider
+let timer, until, delay, tabMode, current, settings
 const pending = new Map()
 const checked = new Set()
 const cleaning = new Map()
@@ -74,11 +78,11 @@ function scheduleCleanup(reader) {
 }
 
 function schedule(request) {
-  if (request.provider !== provider) return
+  if (!settings.enabled || !settings.providers.has(request.provider)) return
   clearTimeout(pending.get(request.id))
   const task = setTimeout(async () => {
     pending.delete(request.id)
-    if (request.provider !== provider) return
+    if (!settings.enabled || !settings.providers.has(request.provider)) return
     try {
       const status = await transfer(home, { ...request, tabMode })
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
@@ -90,6 +94,7 @@ function schedule(request) {
 }
 
 function stop() {
+  current = undefined
   clearInterval(timer)
   timer = undefined
   for (const task of pending.values()) clearTimeout(task)
@@ -99,25 +104,45 @@ function stop() {
 }
 
 export function onRequest(_body, ctx) {
-  if (process.platform !== 'win32' || ctx.protocol !== 'responses') return
-  if (ctx.options?.enabled === false || !ctx.options?.provider) {
-    provider = undefined
+  if (process.platform !== 'win32' || ctx.protocol !== 'responses' || (ctx.agent && ctx.agent !== 'codex')) return
+  const providers = selectedProviders(ctx.options)
+  const quality = ctx.options?.quality !== false
+  settings = { providers, enabled:ctx.options?.enabled !== false, alerts:ctx.options?.alerts !== false }
+  if (!providers.size || (!settings.enabled && !quality)) {
     stop()
     return
   }
-  provider = ctx.options.provider
   tabMode = ctx.options?.tabMode === 'new' ? 'new' : 'same'
   delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
-  until = Date.now() + 180000
-  if (timer) return
+  until = Date.now() + 1200000
+  const key = JSON.stringify([quality, ...providers])
+  if (timer && current === key) return
+  stop()
+  current = key
   try {
-    const readNew = followUsage(usage, schedule, scheduleCleanup)
+    const offset = statSync(usage).size
+    const monitor = quality && createMonitor(home, providers, (title, message) => {
+      if (settings.alerts && current === key) notify(title, message)
+    })
+    const readNew = followUsage(usage, schedule, scheduleCleanup, monitor?.add, offset)
     let busy = false
+    let initial = true
     timer = setInterval(async () => {
       if (busy) return
       if (Date.now() > until && !pending.size) return stop()
       busy = true
-      try { await readNew(Date.now(), provider) } catch (error) { logError(error) }
+      try {
+        if (initial && monitor) {
+          initial = false
+          await monitor.seed(usage, Date.now(), offset)
+        }
+        if (key !== current) return
+        await readNew(Date.now(), providers)
+        if (monitor && current === key) {
+          const snapshot = await monitor.refresh(Date.now())
+          if (snapshot && current === key) await publish(snapshot)
+        }
+      } catch (error) { logError(error) }
       finally { busy = false }
     }, 1000)
     timer.unref()
