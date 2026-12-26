@@ -4,7 +4,6 @@ import os from 'node:os'
 import path from 'node:path'
 import { candidate, cleanupReadBrief, isLocalCodexUsage, selectedProviders } from './handoff.mjs'
 import { transfer } from './launch.mjs'
-import { createMonitor, publish } from './monitor.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -16,8 +15,8 @@ function logError(error) {
 
 // Start at EOF on the first live request. The usage file is appended at response time.
 // No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess, onRow, start = statSync(file).size) {
-  let offset = start
+export function followUsage(file, consume, onSuccess) {
+  let offset = statSync(file).size
   let fragment = Buffer.alloc(0)
   return async function readNew(now, provider) {
     const handle = await open(file, 'r')
@@ -38,7 +37,6 @@ export function followUsage(file, consume, onSuccess, onRow, start = statSync(fi
         if (!line.trim()) continue
         let row
         try { row = JSON.parse(line) } catch { continue }
-        onRow?.(row, now)
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
         const request = candidate(row, now, selected)
         if (request) consume(request)
@@ -112,40 +110,27 @@ export function onRequest(_body, ctx) {
     pending.delete(ctx.session)
   }
   const providers = selectedProviders(ctx.options)
-  const quality = ctx.options?.quality !== false
   settings = { providers, enabled:ctx.options?.enabled !== false }
-  if (!providers.size || (!settings.enabled && !quality)) {
+  if (!providers.size || !settings.enabled) {
     stop()
     return
   }
   tabMode = ctx.options?.tabMode === 'new' ? 'new' : 'same'
   delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
   until = Date.now() + 1200000
-  const key = JSON.stringify([quality, ...providers])
+  const key = JSON.stringify([...providers])
   if (timer && current === key) return
   stop()
   current = key
   try {
-    const offset = statSync(usage).size
-    const monitor = quality && createMonitor(home, providers)
-    const readNew = followUsage(usage, schedule, scheduleCleanup, monitor?.add, offset)
+    const readNew = followUsage(usage, schedule, scheduleCleanup)
     let busy = false
-    let initial = true
     timer = setInterval(async () => {
       if (busy) return
       if (Date.now() > until && !pending.size) return stop()
       busy = true
       try {
-        if (initial && monitor) {
-          initial = false
-          await monitor.seed(usage, Date.now(), offset)
-        }
-        if (key !== current) return
-        await readNew(Date.now(), providers)
-        if (monitor && current === key) {
-          const snapshot = await monitor.refresh(Date.now())
-          if (snapshot && current === key) await publish(snapshot)
-        }
+        if (key === current) await readNew(Date.now(), providers)
       } catch (error) { logError(error) }
       finally { busy = false }
     }, 1000)

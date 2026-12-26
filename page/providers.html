@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>在后台记录 Codex CLI 会话进度，达到百次上限后自动接续。</p>
+    <p>Codex CLI 达到百次上限后，先查询当前 Git 分支，再接续原任务。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -19,10 +19,6 @@
         <p id="provider-status" role="status">正在读取供应商…</p>
         <button id="retry-providers" type="button" hidden>重新读取</button>
       </section>
-      <label>
-        <span>后台记录会话进度</span>
-        <input id="quality" type="checkbox" role="switch">
-      </label>
       <label>
         <span>自动接续 Codex 会话</span>
         <input id="enabled" type="checkbox" role="switch">
@@ -45,24 +41,6 @@
       </label>
     </fieldset>
     <output role="status"></output>
-    <section id="sessions" hidden>
-      <div class="heading">
-        <h2>会话检查</h2>
-        <select id="filter" aria-label="筛选会话">
-          <option value="all">全部会话</option>
-          <option value="todo">需要关注</option>
-          <option value="ready">四项齐全</option>
-        </select>
-      </div>
-      <p id="freshness"></p>
-      <div id="background"></div>
-      <div id="rows"></div>
-    </section>
-    <details>
-      <summary>怎样统计会话？</summary>
-      <p>按实际供应商和 Codex 会话分别统计。检查至少 2 次提问、15 至 100 次回复、工具定义以及成对的调用与返回。只统计能与本机记录对应的成功回复，自动交接和系统提示不计入提问。</p>
-      <p>展开会话可获取在原项目内继续工作的命令。平台可能分段判卷，具体结果以其明细为准。</p>
-    </details>
     <details>
       <summary>什么时候会自动接续？</summary>
       <p>Magpie 记录所选供应商返回 HTTP 400，且同一条 Codex 会话提示「本会话累计调用已达 100 次上限，请新开会话继续」，才会接续。插件按报错判断，普通限流和网络错误会跳过。</p>
@@ -70,7 +48,7 @@
     <details>
       <summary>新会话会接到哪些内容？</summary>
       <p>选择当前标签页时，插件会等原终端空闲，再用 <code>/new</code> 接续。原终端已关闭、正在输入或已收到新指令时，取消本次接续。</p>
-      <p>原任务、后续要求、最近进度、涉及的文件和最后一次操作的位置。新会话可以按行号回查原记录。</p>
+      <p>新会话先收到「查询当前git分支」。查询完成后，插件发送原交接提示，按交接文件里的要求和进度继续工作。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>
   </main>

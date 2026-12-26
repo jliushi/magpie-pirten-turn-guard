@@ -7,6 +7,7 @@ import path from 'node:path'
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 const limitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
+export const branchPrompt = '查询当前git分支'
 const seconds = 1000
 
 export function isLocalCodexUsage(row) {
@@ -109,6 +110,7 @@ export async function cleanupReadBrief(home, reader) {
   const file = await findRollout(home, reader)
   if (!file) return 'waiting'
   let meta, parent, recorded
+  let first = true
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
   for await (const raw of lines) {
     if (!raw.trim()) continue
@@ -141,6 +143,10 @@ export async function cleanupReadBrief(home, reader) {
     if (!parent && p.type === 'message' && p.role === 'user') {
       const text = messageText(p)
       if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
+      if (first && text === branchPrompt) {
+        first = false
+        continue
+      }
       parent = text.match(handoffTag)?.[1]
       if (!meta || !sessionId.test(parent) || parent === reader) return 'unrelated'
     }
@@ -177,7 +183,16 @@ export async function readHandoff(home, file, request) {
       const text = messageText(p)
       if (/^(# AGENTS\.md instructions for |<environment_context>|<turn_aborted>)/.test(text)) continue
       const match = text.match(handoffTag)
-      if (match && !user.length) {
+      // Only discard the branch check when the following message proves
+      // this is one of our handoffs. A standalone branch question is real work.
+      const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
+      if (match && !parent && (!user.length || prefixed)) {
+        if (prefixed) {
+          user.length = 0
+          progress.length = 0
+          files.clear()
+          lastTool = undefined
+        }
         parent = match[1]
         continue
       }

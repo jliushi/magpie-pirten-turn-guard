@@ -3,12 +3,17 @@ import { mkdir, stat, writeFile, unlink } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
+import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
+
+const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
+const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
 
 export function terminalArgs(turn, brief, file, codex) {
   const { cwd, source } = brief
   const sandbox = turn.sandbox_policy?.type
-  const args = ['-w', '0', 'new-tab', '--title', 'Pirten百轮守护', '-d', cwd, ...codex, '-C', cwd,
+  const args = ['-w', '0', 'new-tab', '--title', 'Pirten百轮守护', '-d', cwd,
+    python, '-3', '-I', '-B', helper, file, turn.model, promptFor(source, file), branchPrompt,
+    ...codex, '-C', cwd,
     '-m', turn.model, '-c', 'model_provider=magpie']
   if (!isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
       !['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox) ||
@@ -17,7 +22,6 @@ export function terminalArgs(turn, brief, file, codex) {
   if (sandbox !== 'danger-full-access') args.push('-s', sandbox)
   if (turn.approval_policy === 'on-request') args.push('-a', 'on-request')
   if (/^[a-z-]+$/.test(turn.effort || '')) args.push('-c', 'model_reasoning_effort=' + turn.effort)
-  args.push(promptFor(source, file))
   // Windows Terminal treats semicolons as command separators even inside arguments.
   if (args.some(arg => /[;\r\n\0]/.test(arg))) throw new Error('unsupported-path')
   return args
@@ -36,7 +40,7 @@ export function findCodex(search = process.env.PATH || '') {
 export function openTerminal(turn, brief, file) {
   const wt = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'wt.exe')
   const codex = findCodex()
-  if (!codex || !existsSync(wt)) throw new Error('cli-missing')
+  if (!codex || !existsSync(wt) || !existsSync(python)) throw new Error('cli-missing')
   const args = terminalArgs(turn, brief, file, codex)
   return new Promise((resolve, reject) => {
     const child = spawn(wt, args, { stdio: 'ignore', windowsHide: true, shell: false })
@@ -46,10 +50,8 @@ export function openTerminal(turn, brief, file) {
 }
 
 function switchTab(turn, brief, saved) {
-  const python = path.join(process.env.SystemRoot, 'py.exe')
   if (!existsSync(python)) return Promise.resolve(11)
-  const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
-  const args = ['-3', '-I', '-B', helper, saved, turn.model, promptFor(brief.source, saved)]
+  const args = ['-3', '-I', '-B', helper, saved, turn.model, promptFor(brief.source, saved), branchPrompt]
   return new Promise((resolve, reject) => {
     const child = spawn(python, args, { stdio: 'ignore', windowsHide: true, shell: false })
     child.once('error', reject)

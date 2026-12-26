@@ -33,23 +33,4 @@ output { display: block; min-height: 42px; font-size: 13px; color: var(--muted);
 summary { color: var(--accent) }
 details + details { margin-top: 12px }
 details p { font-size: 14px; margin: 10px 0 }
-small, #freshness { color: var(--muted); font-size: 13px; font-weight: 400 }
-#sessions { margin-bottom: 24px }
-.heading { display: flex; align-items: center; justify-content: space-between; gap: 10px }
-.heading h2 { margin: 0; font-size: 18px }
-.heading strong { overflow-wrap: anywhere; color: var(--ink) }
-#freshness { margin: 5px 0 12px }
-#background:not(:empty) { padding: 10px 14px; border-left: 3px solid var(--line); margin-bottom: 16px }
-#background p { font-size: 13px; margin: 3px 0 0 }
-#rows details { border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px }
-#rows summary { display: block; list-style: none }
-#rows summary::-webkit-details-marker { display: none }
-#rows summary:hover strong { color: var(--accent) }
-.badge { flex: none; font-size: 13px; border-radius: 6px; padding: 2px 9px; background: color-mix(in srgb,currentColor 9%, transparent) }
-.checks { display: grid; grid-template-columns: repeat(4,1fr); font-size: 13px; gap: 6px; margin-top: 10px }
-.ok { color: var(--accent) }
-.pending { color: var(--muted); font-size: 13px; margin-top: 8px }
-#rows summary small { overflow-wrap: anywhere }
-.warn, .missing, .interrupted, .limited, .near, .over { color: light-dark(#995200,#ffbb66) }
-.command { width: 100%; color: inherit; font: 13px/1.5 Consolas, monospace; background: transparent; border-radius: 5px; border: 1px solid var(--line); padding: 7px }
-@media (max-width: 560px) { .checks { grid-template-columns: repeat(2,1fr) } }
+small { color: var(--muted); font-size: 13px; font-weight: 400 }

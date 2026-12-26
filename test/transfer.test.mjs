@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
 import { launchHandoff, terminalArgs, transfer } from '../launch.mjs'
 
@@ -111,7 +111,9 @@ test('Concurrent and repeated events produce one launch, with a local brief only
     assert.deepEqual(brief.files, ['main.ts'])
     assert.equal(brief.lastTool.resultLine, 9)
     const args = terminalArgs(turn, brief, file, ['codex.exe'])
-    assert.equal(args.at(-1), promptFor(id, file))
+    const helper = args.findIndex(arg => arg.endsWith('same_tab.py'))
+    assert.ok(helper >= 0)
+    assert.deepEqual(args.slice(helper + 1, helper + 6), [file, turn.model, promptFor(id, file), branchPrompt, 'codex.exe'])
     assert.equal(args.join(' ').includes('不要推送'), false)
     assert.ok(args.includes('workspace-write') && args.includes('on-request') && args.includes(request.model))
     assert.throws(() => terminalArgs(turn, {...brief, cwd:home+';x'}, file, ['codex.exe']))
@@ -150,6 +152,14 @@ test('Failed launch releases lock and the next handoff carries forward user requ
   assert.equal(result, 'launched')
 })
 
+test('a branch question without an automatic handoff remains a user requirement', async t => {
+  const {home, file, log} = await fixture(t)
+  await writeFile(file, log.replace(user('继续检查，不要推送'), user(branchPrompt)) + ended(limit))
+  await transfer(home, request, (turn, brief) => {
+    assert.deepEqual(brief.user.map(item => item.text), [branchPrompt])
+  })
+})
+
 test('Use current tab by default. Never duplicate an in-progress switch or overwrite a draft', async t => {
   const {home} = await fixture(t)
   const separate = () => assert.fail('unexpected new tab')
@@ -180,7 +190,10 @@ test('Only a full read followed by model activity deletes the brief, and the cha
   const body = await readFile(saved, 'utf8')
   const reader = id.slice(0, -1) + '8'
   const next = file.replace(id, reader)
-  const start = log.replace(id, reader).replace(user('继续检查，不要推送'), user(promptFor(id, saved)))
+  const prefix = log.replace(id, reader).replace(user('继续检查，不要推送'), user(branchPrompt))
+  await writeFile(next, prefix)
+  assert.equal(await cleanupReadBrief(home, reader), 'waiting')
+  const start = prefix + user(promptFor(id, saved))
   const output = text => record('response_item', {
     type:'custom_tool_call_output', call_id:'read',
     output: [{type:'input_text', text:'Script completed'}, {type:'input_text', text:'Output:\r\n' + text + '\r\n'}]

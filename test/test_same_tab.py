@@ -1,5 +1,7 @@
 """Offline console replay. No Codex process or network connection is used."""
 
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -10,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import same_tab as tab
 
 
+QUESTION = "查询当前git分支"
 MODEL = "pirten/example"
 ERROR = "■ pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）"
 EMPTY = "› Ask Codex to do anything"
@@ -43,9 +46,15 @@ class TerminalReplay(unittest.TestCase):
             tab, time=SimpleNamespace(monotonic=lambda: self.time, sleep=self.advance),
             attached=lambda pid: pid == 42, codex_owner=lambda file: 42,
             screen=lambda: self.frame, send=self.send,
+            queued_handoff=self.release,
         )
         patches.start()
         self.addCleanup(patches.stop)
+
+    def release(self, pid, lock, model, question, prompt):
+        self.assertEqual(self.sent[-2:], [QUESTION, "\r"])
+        self.assertEqual(question, QUESTION)
+        return 0 if tab.submit(pid, lock, model, prompt, lambda: True) else tab.BUSY
 
     def advance(self, seconds):
         self.time += seconds
@@ -65,20 +74,41 @@ class TerminalReplay(unittest.TestCase):
         self.picker = PICKER
         with patch.object(tab, "screen", side_effect=lambda: IDLE if self.time > 4 else (0, [], [])):
             self.assertTrue(tab.ready_to_switch(42, MODEL, self.rollout, 7))
-        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
-        self.assertEqual(self.sent, ["/new", "\r", "\r", "交接内容", "\r"])
+        self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容"), 0)
+        self.assertEqual(self.sent, ["/new", "\r", "\r", QUESTION, "\r", "交接内容", "\r"])
 
     def test_direct_new_has_no_extra_enter(self):
         self.picker = None
-        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
-        self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
+        self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容"), 0)
+        self.assertEqual(self.sent, ["/new", "\r", QUESTION, "\r", "交接内容", "\r"])
 
     def test_user_input_takes_priority_during_handoff(self):
-        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.BUSY)
+        self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容", lambda: False), tab.BUSY)
         self.assertEqual(self.sent, [])
         current = Mock(side_effect=[True, False])
-        self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", current), tab.INCOMPLETE)
+        self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容", current), tab.INCOMPLETE)
         self.assertEqual(self.sent, ["/new"])
+
+    def test_queue_requires_the_first_turn_to_finish_without_interruption(self):
+        records = [
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "a"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+             "content": [{"text": QUESTION}]}},
+        ]
+
+        def state():
+            file = Mock()
+            file.open.return_value = io.BytesIO(b"".join(
+                json.dumps(record).encode() + b"\n" for record in records))
+            return tab.branch_state(file, self.new.stem, MODEL, QUESTION)
+
+        self.assertEqual(state(), "waiting")
+        records.append({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "a"}})
+        self.assertEqual(state(), "ready")
+        records.append({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "b"}})
+        self.assertEqual(state(), "stop")
+        records[-1] = {"type": "event_msg", "payload": {"type": "turn_aborted"}}
+        self.assertEqual(state(), "stop")
 
     def test_alternate_limit_message(self):
         frame = (2, ["■ 当前会话已达 100 轮上限，请新开会话继续", EMPTY], ["", MODEL])
@@ -106,7 +136,7 @@ class TerminalReplay(unittest.TestCase):
                 return (0, changed, [])
             return self.frame
         with patch.object(tab, "screen", side_effect=redraw):
-            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容"), tab.INCOMPLETE)
         self.assertEqual(self.sent, ["/new", "\r"])
 
     def test_unknown_picker_and_different_selection_are_left_alone(self):
@@ -115,7 +145,7 @@ class TerminalReplay(unittest.TestCase):
             self.picker = PICKER.copy()
             self.picker[index] = replacement
             self.sent.clear()
-            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容"), tab.INCOMPLETE)
             self.assertEqual(self.sent, ["/new", "\r"])
 
     def test_draft_new_activity_or_other_model_cancels(self):
@@ -130,7 +160,7 @@ class TerminalReplay(unittest.TestCase):
         with patch.object(tab, "send", side_effect=lambda pid, text: self.sent.append(text)), \
                 patch.object(tab, "screen", side_effect=lambda: (6, ["› /new"], []) if len(self.sent) == 1
                              else (0, PICKER, [])):
-            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), tab.INCOMPLETE)
+            self.assertEqual(tab.switch(42, self.locks, MODEL, QUESTION, "交接内容"), tab.INCOMPLETE)
         self.assertEqual(self.sent, ["/new", "\r", "\r"])
 
 
