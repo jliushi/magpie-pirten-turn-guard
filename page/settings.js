@@ -1,0 +1,92 @@
+const fields = document.querySelector('fieldset')
+const enabled = document.querySelector('#enabled')
+const providers = document.querySelector('#providers')
+const providerStatus = document.querySelector('#provider-status')
+const retryProviders = document.querySelector('#retry-providers')
+const delay = document.querySelector('#delay')
+const tabMode = document.querySelector('#tabMode')
+const status = document.querySelector('output')
+let options = {}
+
+function render() {
+  enabled.checked = options.enabled !== false
+  delay.value = String(options.delaySeconds || 3)
+  tabMode.value = options.tabMode === 'new' ? 'new' : 'same'
+  tabMode.disabled = !enabled.checked
+  delay.disabled = !enabled.checked
+  for (const button of providers.querySelectorAll('button')) {
+    button.setAttribute('aria-pressed', String(button.dataset.provider === options.provider))
+  }
+}
+
+function showProviders(list) {
+  const choices = new Map()
+  for (const item of list) {
+    if (typeof item?.id !== 'string' || !/^[a-z0-9][\w.-]*$/i.test(item.id)) continue
+    const name = typeof item.name === 'string' ? item.name.trim() : ''
+    choices.set(item.id, name && name !== item.id ? `${name}（${item.id}）` : item.id)
+  }
+  if (options.provider && !choices.has(options.provider)) choices.set(options.provider, options.provider)
+  providers.replaceChildren(...Array.from(choices, ([id, name]) => {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.provider = id
+    button.textContent = name
+    button.addEventListener('click', () => save({ ...options, provider: options.provider === id ? '' : id }))
+    return button
+  }))
+  render()
+  return choices.size
+}
+
+async function loadProviders() {
+  retryProviders.hidden = true
+  providerStatus.textContent = '正在读取供应商…'
+  providerStatus.hidden = false
+  try {
+    const list = await magpie.read('providers:list')
+    if (!Array.isArray(list)) throw new Error('invalid-provider-list')
+    const count = showProviders(list)
+    providerStatus.hidden = count > 0
+    if (!count) providerStatus.textContent = 'Magpie 暂无供应商。'
+  } catch {
+    showProviders([])
+    providerStatus.textContent = '供应商列表读取失败。'
+    retryProviders.hidden = false
+  }
+}
+
+async function init() {
+  try {
+    await magpie.ready
+    options = await magpie.options.get() || {}
+    render()
+    fields.disabled = false
+    await loadProviders()
+  } catch {
+    providerStatus.hidden = true
+    status.value = '无法读取配置，请在 Magpie 插件页重新打开。'
+  }
+}
+
+async function save(next) {
+  if (fields.disabled) return
+  fields.disabled = true
+  try {
+    await magpie.options.set(next)
+    options = next
+    status.value = '已保存'
+  } catch {
+    status.value = '保存失败，请重试。'
+  } finally {
+    render()
+    fields.disabled = false
+  }
+}
+
+fields.addEventListener('change', () => {
+  save({ ...options, enabled: enabled.checked, delaySeconds: Number(delay.value), tabMode: tabMode.value })
+})
+retryProviders.addEventListener('click', loadProviders)
+
+init()

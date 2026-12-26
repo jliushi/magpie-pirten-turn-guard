@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · 监控所选供应商的单会话百次上限，自动在 Windows 终端中接续 Codex 任务。",
@@ -22,7 +22,7 @@
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },
-      "file": "page/index.html"
+      "file": "page/providers.html"
     }
   },
   "scripts": { "test": "node --test test/*.test.mjs" }

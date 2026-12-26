@@ -4,24 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Pirten百轮守护</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="settings.css">
   <script src="_magpie/bridge.js"></script>
-  <script src="app.js" defer></script>
+  <script src="settings.js" defer></script>
 </head>
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
     <p>所选供应商提示会话已达 100 次上限并要求新开会话时，在原目录用同一模型继续任务。</p>
     <fieldset disabled>
+      <section class="provider-settings" aria-labelledby="provider-title">
+        <h2 id="provider-title">监控供应商</h2>
+        <div id="providers" class="provider-list" role="group" aria-labelledby="provider-title"></div>
+        <p id="provider-status" role="status">正在读取供应商…</p>
+        <button id="retry-providers" type="button" hidden>重新读取</button>
+      </section>
       <label>
         <span>自动接续 Codex 会话</span>
         <input id="enabled" type="checkbox" role="switch">
-      </label>
-      <label>
-        <span>监控供应商</span>
-        <select id="provider">
-          <option value="">请选择供应商</option>
-        </select>
       </label>
       <label>
         <span>新会话打开位置</span>

@@ -10,8 +10,16 @@
 body { margin: 0; color: var(--ink); background: light-dark(#fafbfb, #161a1c) }
 main { margin: 0 auto; max-width: 720px; padding: clamp(18px, 6vw, 56px) }
 h1 { font-size: 24px; line-height: 1.35; margin: 0 }
+h2 { font-size: 15px; font-weight: 600; margin: 0 0 10px }
 p { color: var(--muted); margin: 10px 0 22px }
 fieldset { margin: 0; padding: 0 18px; border: 1px solid var(--line); border-radius: 12px; min-width: 0 }
+.provider-settings { padding: 17px 0; border-bottom: 1px solid var(--line) }
+.provider-list { display: flex; flex-wrap: wrap; gap: 8px }
+.provider-list button, #retry-providers { color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 7px; padding: 4px 10px; font: inherit; font-size: 14px; overflow-wrap: anywhere; cursor: pointer }
+.provider-list button:hover, .provider-list button[aria-pressed="true"], #retry-providers:hover { border-color: var(--accent); color: var(--accent) }
+.provider-list button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent) }
+#provider-status { margin: 6px 0 0; font-size: 14px }
+#retry-providers { margin-top: 8px }
 label { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 0 }
 label + label { border-top: 1px solid var(--line) }
 input, select, summary { cursor: pointer }
