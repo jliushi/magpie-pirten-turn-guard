@@ -3,11 +3,10 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, promptFor } from '../handoff.mjs'
 import { followUsage } from '../pirten.hooks.mjs'
 import { launchHandoff, terminalArgs, transfer } from '../launch.mjs'
 
-const branchPrompt = '查询当前git分支'
 const time = new Date(2026, 0, 1, 12)
 const stamp = time.getTime().toString(16).padStart(12, '0')
 const id = stamp.slice(0, 8) + '-' + stamp.slice(8) + '-7000-8000-000000000001'
@@ -193,8 +192,8 @@ test('a branch question without an automatic handoff remains a user requirement'
 test('Use current tab by default. Never duplicate an in-progress switch or overwrite a draft', async t => {
   const {home} = await fixture(t)
   const separate = () => assert.fail('unexpected new tab')
-  const current = code => (turn, brief, saved, mode) => {
-    return launchHandoff(turn, brief, saved, mode, async () => code, separate)
+  const current = code => (turn, brief, saved, options) => {
+    return launchHandoff(turn, brief, saved, options, async () => code, separate)
   }
   assert.equal(await transfer(home, request, current(11)), 'busy')
   await assert.rejects(transfer(home, request, current(12)), /same-tab-incomplete/)
@@ -208,9 +207,26 @@ test('Only explicit new-tab mode can start another terminal after the original c
   let count = 0
   const separate = () => { count++ }
   const unexpected = () => assert.fail('unexpected switch')
-  assert.equal(await launchHandoff(turn, brief, 'brief.json', 'new', unexpected, separate), 'new-tab')
-  assert.equal(await launchHandoff(turn, brief, 'brief.json', 'same', () => 10, separate), 'busy')
+  assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'new'}, unexpected, separate), 'new-tab')
+  assert.equal(await launchHandoff(turn, brief, 'brief.json', {tabMode:'same'}, () => 10, separate), 'busy')
   assert.equal(count, 1)
+})
+
+test('only an explicit boolean enables the branch question in either launch mode', async t => {
+  const {home, turn} = await fixture(t)
+  const brief = {source: id, cwd: home}
+  for (const askBranch of [undefined, false, 'true', true]) {
+    for (const tabMode of ['same', 'new']) {
+      const seen = []
+      const capture = (turn, brief, file, value) => { seen.push(value); return 0 }
+      await launchHandoff(turn, brief, 'brief.json', {tabMode, askBranch}, capture, capture)
+      assert.deepEqual(seen, [askBranch === true])
+    }
+    const args = terminalArgs(turn, brief, 'brief.json', ['codex.exe'], askBranch)
+    assert.equal(args.filter(value => value === promptFor(id, 'brief.json')).length, 1)
+    assert.equal(args.includes(branchPrompt), askBranch === true)
+    assert.equal(args.some(value => value.endsWith('same_tab.py')), askBranch === true)
+  }
 })
 
 test('Only a full read followed by model activity deletes the brief, and the chain continues', async t => {

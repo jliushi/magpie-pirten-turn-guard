@@ -1,5 +1,7 @@
 """Offline console replay. No Codex process or network connection is used."""
 
+import io
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +13,7 @@ import same_tab as tab
 
 
 MODEL = "pirten/example"
+QUESTION = "查询当前git分支"
 ERROR = "■ pirten: 本会话累计调用已达 100 次上限，请新开会话继续（前面已合格记录不受影响）"
 EMPTY = "› Ask Codex to do anything"
 IDLE = (2, [ERROR, "", EMPTY], ["", "  workbuddy Credits 100/200", "  ? for shortcuts"])
@@ -72,6 +75,34 @@ class TerminalReplay(unittest.TestCase):
         self.picker = None
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容"), 0)
         self.assertEqual(self.sent, ["/new", "\r", "交接内容", "\r"])
+
+    def test_branch_question_is_opt_in_and_handoff_waits_for_completion(self):
+        self.picker = None
+        with patch.object(tab, "queued_handoff", return_value=0) as queue:
+            self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", question=QUESTION), 0)
+        self.assertEqual(self.sent, ["/new", "\r", QUESTION, "\r"])
+        queue.assert_called_once_with(42, self.new, MODEL, QUESTION, "交接内容")
+
+    def test_waiting_for_the_branch_stops_on_interruption_or_another_turn(self):
+        records = [
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "a"}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+             "content": [{"text": QUESTION}]}},
+        ]
+
+        def state():
+            file = Mock()
+            file.open.return_value = io.BytesIO(b"".join(
+                json.dumps(record).encode() + b"\n" for record in records))
+            return tab.branch_state(file, self.new.stem, MODEL, QUESTION)
+
+        self.assertEqual(state(), "waiting")
+        records.append({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "a"}})
+        self.assertEqual(state(), "ready")
+        records.append({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "b"}})
+        self.assertEqual(state(), "stop")
+        records[-1] = {"type": "event_msg", "payload": {"type": "turn_aborted"}}
+        self.assertEqual(state(), "stop")
 
     def test_user_input_takes_priority_during_handoff(self):
         self.assertEqual(tab.switch(42, self.locks, MODEL, "交接内容", lambda: False), tab.BUSY)

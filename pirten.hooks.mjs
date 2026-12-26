@@ -51,7 +51,7 @@ export function followUsage(file, consume, onSuccess) {
   }
 }
 
-let timer, until, delay, tabMode, current, settings
+let timer, until, delay, current, settings
 const pending = new Map()
 const checked = new Set()
 const cleaning = new Map()
@@ -82,7 +82,7 @@ function schedule(request) {
     pending.delete(request.id)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
     try {
-      const status = await transfer(home, { ...request, tabMode })
+      const status = await transfer(home, { ...request, tabMode: settings.tabMode, askBranch: settings.askBranch })
       console.info('[pirten-handoff]', request.id.slice(0, 8), status)
     } catch (error) {
       logError(error)
@@ -110,12 +110,16 @@ export function onRequest(_body, ctx) {
     pending.delete(ctx.session)
   }
   const providers = selectedProviders(ctx.options)
-  settings = { providers, enabled:ctx.options?.enabled !== false }
+  settings = {
+    providers,
+    enabled: ctx.options?.enabled !== false,
+    tabMode: ctx.options?.tabMode === 'new' ? 'new' : 'same',
+    askBranch: ctx.options?.askBranch === true
+  }
   if (!providers.size || !settings.enabled) {
     stop()
     return
   }
-  tabMode = ctx.options?.tabMode === 'new' ? 'new' : 'same'
   delay = Math.max(2, Math.min(30, Number(ctx.options?.delaySeconds) || 3)) * 1000
   until = Date.now() + 1200000
   const key = JSON.stringify([...providers])

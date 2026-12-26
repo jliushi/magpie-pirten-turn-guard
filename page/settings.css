@@ -29,6 +29,7 @@ input[type=checkbox] { margin: 0; appearance: none; width: 42px; height: 24px; b
 input::before { display: block; content: ""; width: 18px; height: 18px; background: Canvas; border-radius: 50% }
 input:checked { background: var(--accent) }
 input:checked::before { transform: translateX(18px) }
+input[type=checkbox]:disabled { opacity: .5; cursor: default }
 output { display: block; min-height: 42px; font-size: 13px; color: var(--muted); padding: 6px 0 }
 summary { color: var(--accent) }
 details + details { margin-top: 12px }

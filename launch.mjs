@@ -4,7 +4,7 @@ import { execFile, spawn } from 'node:child_process'
 import { promisify } from 'node:util'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
+import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -22,10 +22,17 @@ async function currentBranch(cwd) {
   }
 }
 
-export function terminalArgs(turn, brief, file, codex) {
+function helperArgs(turn, brief, file, askBranch) {
+  const args = ['-3', '-I', '-B', helper, file, turn.model, promptFor(brief.source, file)]
+  if (askBranch === true) args.push(branchPrompt)
+  return args
+}
+
+export function terminalArgs(turn, brief, file, codex, askBranch = false) {
   const { cwd, source } = brief
   const sandbox = turn.sandbox_policy?.type
   const args = ['-w', '0', 'new-tab', '--title', 'Pirten百轮守护', '-d', cwd,
+    ...(askBranch === true ? [python, ...helperArgs(turn, brief, file, true)] : []),
     ...codex, '-C', cwd,
     '-m', turn.model, '-c', 'model_provider=magpie']
   if (!isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
@@ -35,7 +42,7 @@ export function terminalArgs(turn, brief, file, codex) {
   if (sandbox !== 'danger-full-access') args.push('-s', sandbox)
   if (turn.approval_policy === 'on-request') args.push('-a', 'on-request')
   if (/^[a-z-]+$/.test(turn.effort || '')) args.push('-c', 'model_reasoning_effort=' + turn.effort)
-  args.push(promptFor(source, file))
+  if (askBranch !== true) args.push(promptFor(source, file))
   // Windows Terminal treats semicolons as command separators even inside arguments.
   if (args.some(arg => /[;\r\n\0]/.test(arg))) throw new Error('unsupported-path')
   return args
@@ -51,11 +58,12 @@ export function findCodex(search = process.env.PATH || '') {
   if (node && script) return [node, script]
 }
 
-export function openTerminal(turn, brief, file) {
+export function openTerminal(turn, brief, file, askBranch = false) {
   const wt = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'wt.exe')
   const codex = findCodex()
   if (!codex || !existsSync(wt)) throw new Error('cli-missing')
-  const args = terminalArgs(turn, brief, file, codex)
+  // Fall back to a direct handoff if the optional queue helper is unavailable.
+  const args = terminalArgs(turn, brief, file, codex, askBranch === true && existsSync(python))
   return new Promise((resolve, reject) => {
     const child = spawn(wt, args, { stdio: 'ignore', windowsHide: true, shell: false })
     child.once('error', reject)
@@ -63,9 +71,9 @@ export function openTerminal(turn, brief, file) {
   })
 }
 
-function switchTab(turn, brief, saved) {
+function switchTab(turn, brief, saved, askBranch) {
   if (!existsSync(python)) return Promise.resolve(11)
-  const args = ['-3', '-I', '-B', helper, saved, turn.model, promptFor(brief.source, saved)]
+  const args = helperArgs(turn, brief, saved, askBranch)
   return new Promise((resolve, reject) => {
     const child = spawn(python, args, { stdio: 'ignore', windowsHide: true, shell: false })
     child.once('error', reject)
@@ -73,16 +81,17 @@ function switchTab(turn, brief, saved) {
   })
 }
 
-export async function launchHandoff(turn, brief, file, mode, same = switchTab, separate = openTerminal) {
-  if (mode !== 'new') {
-    const code = await same(turn, brief, file)
+export async function launchHandoff(turn, brief, file, options = {}, same = switchTab, separate = openTerminal) {
+  const askBranch = options.askBranch === true
+  if (options.tabMode !== 'new') {
+    const code = await same(turn, brief, file, askBranch)
     if (code === 0) return 'same-tab'
     // A closed terminal and a temporarily unavailable one look alike.
     // Only an explicit new-tab preference permits opening another window.
     if (code === 10 || code === 11) return 'busy'
     throw new Error('same-tab-incomplete')
   }
-  await separate(turn, brief, file)
+  await separate(turn, brief, file, askBranch)
   return 'new-tab'
 }
 
@@ -111,7 +120,7 @@ export async function transfer(home, request, launch = launchHandoff) {
       await unlink(lock)
       return 'continued'
     }
-    const status = await launch(turn, brief, saved, request.tabMode)
+    const status = await launch(turn, brief, saved, { tabMode: request.tabMode, askBranch: request.askBranch === true })
     if (status === 'busy') await unlink(lock)
     return status ?? 'launched'
   } catch (error) {

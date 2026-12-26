@@ -24,6 +24,10 @@
         <input id="enabled" type="checkbox" role="switch">
       </label>
       <label>
+        <span>接续前多发一句「查询当前git分支」</span>
+        <input id="askBranch" type="checkbox" role="switch">
+      </label>
+      <label>
         <span>新会话打开位置</span>
         <select id="tabMode">
           <option value="same">当前标签页</option>
@@ -48,7 +52,7 @@
     <details>
       <summary>新会话会接到哪些内容？</summary>
       <p>选择当前标签页时，插件会等原终端空闲，再用 <code>/new</code> 接续。原终端已关闭、正在输入或已收到新指令时，取消本次接续。</p>
-      <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，只发送一条交接提示，按原要求和进度继续工作。</p>
+      <p>Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
       <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
     </details>
   </main>

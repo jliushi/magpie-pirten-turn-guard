@@ -1,6 +1,6 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "type": "module",
   "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
@@ -13,12 +13,12 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Codex CLI 触发百次调用或 250K 上下文上限后，沿用原工作目录和项目指令，用一条提示接续任务。",
-      "en": "Resume Codex CLI work with the original working directory and native project instructions after a 100-call or 250K context limit."
+      "zh": "Codex CLI 触发百次调用或 250K 上下文上限后自动接续，可选择先询问当前 Git 分支。",
+      "en": "Continue Codex CLI work at the 100-call or 250K context limit, with an optional Git branch question before handoff."
     },
     "hooks": "./pirten.hooks.mjs",
     "permissions": ["providers:list"],
-    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same" },
+    "options": { "enabled": true, "providers": [], "delaySeconds": 3, "tabMode": "same", "askBranch": false },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },

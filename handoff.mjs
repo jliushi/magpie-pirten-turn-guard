@@ -8,8 +8,8 @@ const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12
 const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
 const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
-// Older releases sent a separate branch question before the handoff.
-const legacyBranchPrompt = '查询当前git分支'
+// Also recognize this optional opening question in older handoff chains.
+export const branchPrompt = '查询当前git分支'
 const seconds = 1000
 
 export function isLocalCodexUsage(row) {
@@ -152,7 +152,7 @@ export async function cleanupReadBrief(home, reader) {
     if (!parent && p.type === 'message' && p.role === 'user') {
       const text = userText(p)
       if (!text && !p.content.some(part => part.type === 'input_image')) continue
-      if (first && text === legacyBranchPrompt) {
+      if (first && text === branchPrompt) {
         first = false
         continue
       }
@@ -193,7 +193,7 @@ export async function readHandoff(home, file, request) {
       const match = text.match(handoffTag)
       // Only discard the branch check when the following message proves
       // this is one of our handoffs. A standalone branch question is real work.
-      const prefixed = user.length === 1 && user[0].text === legacyBranchPrompt && !user[0].images
+      const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
       if (match && !parent && (!user.length || prefixed)) {
         if (prefixed) {
           user.length = 0
