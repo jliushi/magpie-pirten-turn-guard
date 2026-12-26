@@ -5,7 +5,8 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
-const limitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
+const callLimitError = /(?:本会话累计调用已达\s*100\s*次|当前会话已达\s*100\s*轮)上限[，,]\s*请新开会话继续/
+const contextLimitError = /当前会话上下文已接近\s*250\s*K\s*上限[，,]\s*请直接新开一个会话继续/i
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 export const branchPrompt = '查询当前git分支'
 const seconds = 1000
@@ -212,9 +213,10 @@ export async function readHandoff(home, file, request) {
     }
     if (lastTool && p.call_id === lastTool.id && p.type.endsWith('_output')) lastTool.resultLine = line
   }
+  const error = end?.payload.error?.message || ''
   if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
       turn.turn_id !== started || turn.model !== request.model ||
-      !limitError.test(end.payload.error?.message || '') ||
+      !(callLimitError.test(error) || contextLimitError.test(error)) ||
       !Number.isFinite(Date.parse(end.timestamp)) ||
       Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
 
@@ -238,7 +240,7 @@ export async function readHandoff(home, file, request) {
 }
 
 export function promptFor(id, briefFile) {
-  return '【Pirten 自动接续 ' + id + '】上次达到百次上限。请先用 UTF-8 读取交接文件「' + briefFile +
+  return '【Pirten 自动接续 ' + id + '】上次触发会话上限。请先用 UTF-8 读取交接文件「' + briefFile +
     '」。按 user 中的原始要求和后续修正继续工作。progress 是历史进度，files 是曾尝试编辑的路径。' +
     '先核对工作区和最后操作结果，必要时按 rollout 和行号查缺失的原文或附件。' +
     '保留已有修改，避免重复提交、发送或部署。沿用原授权范围，若任务已完成则直接报告结果。'

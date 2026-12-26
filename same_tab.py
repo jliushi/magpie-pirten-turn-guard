@@ -110,10 +110,11 @@ def composer_matches(frame, model, expected=None, check_error=False):
         if x != 2 or rows[-1].strip() != "› Ask Codex to do anything":
             return False
         if check_error:
-            history = "".join("".join(rows[-19:-1]).split())
-            return any(error in history.replace("，", ",") for error in (
+            history = "".join("".join(rows[-19:-1]).split()).replace("，", ",").upper()
+            return any(error in history for error in (
                 "本会话累计调用已达100次上限,请新开会话继续",
                 "当前会话已达100轮上限,请新开会话继续",
+                "当前会话上下文已接近250K上限,请直接新开一个会话继续",
             ))
         return True
     start = next((i for i in reversed(range(len(rows))) if rows[i].startswith("› ")), None)

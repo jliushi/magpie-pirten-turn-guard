@@ -1,9 +1,9 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · 多供应商 Codex CLI 百次自动接续。",
+  "description": "Pirten百轮守护 · Codex CLI 百次调用和 250K 上下文上限自动接续。",
   "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
   "repository": {
     "type": "git",
@@ -13,8 +13,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Codex CLI 达到百次上限后，先查询当前 Git 分支，再按原任务继续。",
-      "en": "Check the current Git branch and continue the original task after the Codex CLI 100-call limit."
+      "zh": "Codex CLI 触发百次调用或 250K 上下文上限后，先查询当前 Git 分支，再按原任务继续。",
+      "en": "Check the current Git branch and resume work after a 100-call or 250K context limit in Codex CLI."
     },
     "hooks": "./pirten.hooks.mjs",
     "permissions": ["providers:list"],

@@ -114,6 +114,12 @@ class TerminalReplay(unittest.TestCase):
         frame = (2, ["■ 当前会话已达 100 轮上限，请新开会话继续", EMPTY], ["", MODEL])
         self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))
 
+    def test_wrapped_context_limit_requires_explicit_new_session_instruction(self):
+        model = "p2/gpt-6.2-sol"
+        rows = ["■ p2: 当前会话上下文已接近 250K 上限，", "请直接新开一个会话继续", EMPTY]
+        self.assertTrue(tab.composer_matches((2, rows, [model]), model, check_error=True))
+        self.assertFalse(tab.composer_matches((2, [rows[0], EMPTY], [model]), model, check_error=True))
+
     def test_rotating_footer_and_cursor_below_picker(self):
         frame = (2, [ERROR, "", EMPTY], ["", "  workbuddy 森果莲 Credits 100% Extra credits 25%"])
         self.assertTrue(tab.composer_matches(frame, MODEL, check_error=True))

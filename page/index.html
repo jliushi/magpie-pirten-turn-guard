@@ -11,7 +11,7 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>Codex CLI 达到百次上限后，先查询当前 Git 分支，再接续原任务。</p>
+    <p>Codex CLI 触发百次调用或 250K 上下文上限后，先查询当前 Git 分支，再接续原任务。</p>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
         <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
@@ -43,7 +43,7 @@
     <output role="status"></output>
     <details>
       <summary>什么时候会自动接续？</summary>
-      <p>Magpie 记录所选供应商返回 HTTP 400，且同一条 Codex 会话提示「本会话累计调用已达 100 次上限，请新开会话继续」，才会接续。插件按报错判断，普通限流和网络错误会跳过。</p>
+      <p>所选供应商返回 HTTP 400，且同一条 Codex 会话因百次调用上限或接近 250K 上下文上限被要求新开会话时，插件会自动接续。普通限流和网络错误会跳过。</p>
     </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>

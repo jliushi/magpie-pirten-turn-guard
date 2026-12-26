@@ -99,6 +99,21 @@ test('Selected supplier can hand off its own model or the original routing group
   }
 })
 
+test('p2 can require a new session at the 250K context limit before 100 calls', async t => {
+  const model = 'p2/gpt-6.2-sol'
+  const {home, file, log} = await fixture(t, model)
+  const message = 'p2: 当前会话上下文已接近 250K 上限，请直接新开一个会话继续（此前已完成的轮次会自动保留计入通过率） (HTTP 400, invalid_request_error)'
+  const rejected = candidate({...row, provider:'p2', req:model}, +time, 'p2')
+  await writeFile(file, log + ended('p2: 当前会话上下文已接近 250K 上限'))
+  assert.equal(await transfer(home, rejected, () => assert.fail('unexpected launch')), 'skipped')
+  await writeFile(file, log + ended(message))
+  const status = await transfer(home, rejected, (turn, brief) => {
+    assert.equal(turn.model, model)
+    assert.equal(brief.source, id)
+  })
+  assert.equal(status, 'launched')
+})
+
 test('Concurrent and repeated events produce one launch, with a local brief only', async t => {
   const {home} = await fixture(t)
   let count = 0
