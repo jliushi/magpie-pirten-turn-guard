@@ -28,7 +28,7 @@ function protect(text) {
 
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
-  if (options.protectTools !== true || ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
+  if (options.protectTools === false || ctx.protocol !== 'responses' || ctx.agent !== 'codex') return
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider]
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || !Array.isArray(body.input)) return

@@ -16,7 +16,7 @@ function selected() {
 
 function render() {
   enabled.checked = options.enabled !== false
-  if (protectTools) protectTools.checked = options.protectTools === true
+  if (protectTools) protectTools.checked = options.protectTools !== false
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
   delay.value = String(options.delaySeconds || 3)
@@ -103,7 +103,7 @@ async function save(next) {
 
 fields.addEventListener('change', () => {
   save({ ...options, enabled: enabled.checked, askBranch: askBranch.checked,
-    protectTools: protectTools ? protectTools.checked : options.protectTools === true,
+    protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     delaySeconds: Number(delay.value), tabMode: tabMode.value })
 })
 retryProviders.addEventListener('click', loadProviders)
