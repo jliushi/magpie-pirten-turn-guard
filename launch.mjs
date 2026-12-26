@@ -3,14 +3,14 @@ import { mkdir, stat, writeFile, unlink } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { findRollout, promptFor, readHandoff } from './handoff.mjs'
+import { findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
 
 export function terminalArgs(turn, brief, file, codex) {
   const { cwd, source } = brief
   const sandbox = turn.sandbox_policy?.type
   const args = ['-w', '0', 'new-tab', '--title', 'Pirten百轮守护', '-d', cwd, ...codex, '-C', cwd,
     '-m', turn.model, '-c', 'model_provider=magpie']
-  if (!/^pirten\/[\w.-]+$/.test(turn.model) || !path.isAbsolute(cwd) ||
+  if (!isModelRoute(turn.model) || !path.isAbsolute(cwd) ||
       !['read-only', 'workspace-write', 'danger-full-access'].includes(sandbox) ||
       !['never', 'on-request'].includes(turn.approval_policy)) throw new Error('unsupported-profile')
   // Keep CLI defaults for unrestricted sessions. Never elevate a more restricted session.

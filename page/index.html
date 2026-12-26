@@ -11,11 +11,17 @@
 <body>
   <main>
     <h1>Pirten百轮守护</h1>
-    <p>当 Pirten 提示已达 100 次上限，自动在原目录用同一模型继续任务。</p>
+    <p>所选供应商提示会话已达 100 次上限并要求新开会话时，在原目录用同一模型继续任务。</p>
     <fieldset disabled>
       <label>
         <span>自动接续 Codex 会话</span>
         <input id="enabled" type="checkbox" role="switch">
+      </label>
+      <label>
+        <span>监控供应商</span>
+        <select id="provider">
+          <option value="pirten">Pirten</option>
+        </select>
       </label>
       <label>
         <span>新会话打开位置</span>
@@ -35,6 +41,10 @@
       </label>
     </fieldset>
     <output role="status"></output>
+    <details>
+      <summary>什么时候会自动接续？</summary>
+      <p>Magpie 记录所选供应商返回 HTTP 400，且同一条 Codex 会话提示「本会话累计调用已达 100 次上限，请新开会话继续」，才会接续。插件按报错判断，普通限流和网络错误会跳过。</p>
+    </details>
     <details>
       <summary>新会话会接到哪些内容？</summary>
       <p>选择当前标签页时，插件会用 <code>/new</code> 打开新会话。找不到原终端时，会改用新标签页。</p>

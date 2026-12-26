@@ -15,7 +15,7 @@ fieldset { margin: 0; padding: 0 18px; border: 1px solid var(--line); border-rad
 label { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 0 }
 label + label { border-top: 1px solid var(--line) }
 input, select, summary { cursor: pointer }
-select { padding: 5px 10px; font: inherit; border-radius: 6px; border: 1px solid var(--line); color: inherit; background: transparent }
+select { min-width: 0; max-width: 62%; padding: 5px 10px; font: inherit; border-radius: 6px; border: 1px solid var(--line); color: inherit; background: transparent }
 option { background: Canvas }
 input { margin: 0; appearance: none; width: 42px; height: 24px; border-radius: 20px; background: var(--muted); padding: 3px; flex: none }
 input::before { display: block; content: ""; width: 18px; height: 18px; background: Canvas; border-radius: 50% }
@@ -23,4 +23,5 @@ input:checked { background: var(--accent) }
 input:checked::before { transform: translateX(18px) }
 output { display: block; min-height: 42px; font-size: 13px; color: var(--muted); padding: 6px 0 }
 summary { color: var(--accent) }
+details + details { margin-top: 12px }
 details p { font-size: 14px; margin: 10px 0 }

@@ -5,20 +5,29 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 
 const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
-const limitError = /pirten[：:]\s*本会话累计调用已达\s*100\s*次上限[，,]\s*请新开会话继续/i
+const limitError = /本会话累计调用已达\s*100\s*次上限[，,]\s*请新开会话继续/
 const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
 const seconds = 1000
 
-// Only a new rejection from the local Codex client is a candidate.
-export function candidate(row, now) {
-  if (row.agent !== 'codex' || row.provider !== 'pirten' ||
-      (row.client_ip && !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) ||
-      row.status !== 400 || row.upstream_status !== 400 ||
-      row.ep !== '/v1/responses' || !sessionId.test(row.session) ||
-      (row.native_session && row.native_session !== row.session)) return
+export function isLocalCodexUsage(row) {
+  return row?.agent === 'codex' && sessionId.test(row.session) &&
+    (!row.client_ip || ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(row.client_ip)) &&
+    (!row.native_session || row.native_session === row.session)
+}
+
+export function isModelRoute(model) {
+  return typeof model === 'string' && /^[\w.-]+(?:\/[\w.-]+)+$/.test(model)
+}
+
+// Match the supplier that served the request and keep the model Codex asked for.
+export function candidate(row, now, provider = 'pirten') {
+  if (!isLocalCodexUsage(row) || row.provider !== provider ||
+      row.status !== 400 || row.upstream_status !== 400 || row.ep !== '/v1/responses') return
+  const model = row.req || (row.model && provider + '/' + row.model)
+  if (!isModelRoute(model)) return
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || Math.abs(now - ended) > 60 * seconds) return
-  return { id: row.session, model: 'pirten/' + row.model, ended }
+  return { id: row.session, provider, model, ended }
 }
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.

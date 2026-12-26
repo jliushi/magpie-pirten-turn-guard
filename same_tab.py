@@ -1,4 +1,4 @@
-"""Switch a local Codex TUI to /new after a verified Pirten limit error."""
+"""Switch a local Codex TUI to /new after a verified session limit error."""
 
 import ctypes as ct
 import json
@@ -101,15 +101,15 @@ def composer_matches(frame, model, expected=None, check_error=False):
     if not rows or any(line.strip() for line in footer[4:]):
         return False
     for line in footer:
-        label = re.match(r"^\s*(?:→\s*)?([\w.-]+/[\w.-]+)(?=\s|$)", line)
-        if label and label[1] != model and not label[1][0].isdigit():
+        label = re.match(r"^\s*(?:→\s*)?([\w.-]+(?:/[\w.-]+)+)(?=\s|$)", line)
+        if label and label[1] != model and not re.fullmatch(r"\d+/\d+", label[1]):
             return False
     if expected is None:
         if x != 2 or rows[-1].strip() != "› Ask Codex to do anything":
             return False
         if check_error:
             history = "".join("".join(rows[-19:-1]).split())
-            return "pirten:本会话累计调用已达100次上限" in history
+            return "本会话累计调用已达100次上限,请新开会话继续" in history.replace("，", ",")
         return True
     start = next((i for i in reversed(range(len(rows))) if rows[i].startswith("› ")), None)
     if start is None:

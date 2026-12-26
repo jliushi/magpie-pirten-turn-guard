@@ -1,9 +1,9 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.1.3",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Pirten百轮守护 · 当 Pirten 提示单会话已达 100 次调用上限，自动在 Windows 终端中为 Codex 新建会话，接着处理原任务。",
+  "description": "Pirten百轮守护 · 监控所选供应商的单会话百次上限，自动在 Windows 终端中接续 Codex 任务。",
   "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
   "repository": {
     "type": "git",
@@ -13,11 +13,12 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "Pirten 达到单会话 100 次调用上限后，自动在当前终端标签页新建 Codex 会话，带上任务要求和进度继续工作。支持 Windows。",
-      "en": "Continue Codex work in a new session in the same Windows Terminal tab when Pirten reports its 100-call session limit."
+      "zh": "所选供应商提示单会话已达 100 次调用上限并要求新开会话时，自动接续 Windows 终端里的 Codex 任务。默认监控 Pirten。",
+      "en": "Continue Codex work in Windows Terminal when the selected provider reports a 100-call session limit and asks for a new session. Defaults to Pirten."
     },
     "hooks": "./pirten.hooks.mjs",
-    "options": { "enabled": true, "delaySeconds": 3, "tabMode": "same" },
+    "permissions": ["providers:list"],
+    "options": { "enabled": true, "provider": "pirten", "delaySeconds": 3, "tabMode": "same" },
     "page": {
       "title": "Pirten百轮守护",
       "titles": { "zh": "Pirten百轮守护", "zh-TW": "Pirten百輪守護" },

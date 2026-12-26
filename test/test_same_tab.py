@@ -79,6 +79,12 @@ class TerminalReplay(unittest.TestCase):
         self.assertTrue(tab.current_worktree_selected((0, PICKER, [])))
         self.assertFalse(tab.current_worktree_selected((0, PICKER + [EMPTY], [])))
 
+    def test_selected_provider_limit_with_wrapped_notice(self):
+        rows = ["■ alternate: 本会话累计调用已达 100 次上限,", "请新开会话继续", EMPTY]
+        self.assertTrue(tab.composer_matches((2, rows, ["group/coding"]), "group/coding", check_error=True))
+        self.assertFalse(tab.composer_matches((2, rows, ["12zx/example"]), "group/coding", check_error=True))
+        self.assertFalse(tab.composer_matches((2, [rows[0], EMPTY], []), MODEL, check_error=True))
+
     def test_selection_changes_before_confirmation(self):
         changed = PICKER.copy()
         changed[2] = "  1. Use current Git worktree"

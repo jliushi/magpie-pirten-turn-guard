@@ -22,7 +22,7 @@ const user = text => record('response_item', {type: 'message', role: 'user', con
 const started = record('event_msg', {type: 'task_started', turn_id: 'task'})
 const ended = message => record('event_msg', {type: 'task_complete', turn_id: 'task', error: {message}})
 
-async function fixture(t) {
+async function fixture(t, model = request.model) {
   const parent = await realpath(os.tmpdir())
   const home = await mkdtemp(path.join(parent, 'magpie-pirten-test-'))
   t.after(async () => {
@@ -35,7 +35,7 @@ async function fixture(t) {
   await mkdir(dir, {recursive: true})
   const file = path.join(dir, 'rollout-2026-01-01T12-00-00-' + id + '.jsonl')
   const meta = {id, source: 'cli', originator: 'codex-tui', model_provider: 'magpie', cwd: home}
-  const turn = {model: request.model, turn_id: 'task', cwd: home, sandbox_policy: {type:'workspace-write'}, approval_policy: 'on-request'}
+  const turn = {model, turn_id: 'task', cwd: home, sandbox_policy: {type:'workspace-write'}, approval_policy: 'on-request'}
   const log = record('session_meta', meta) + started + record('turn_context', turn) +
     user('# AGENTS.md instructions for demo') + user('继续检查，不要推送') +
     record('response_item', {type:'reasoning', text:'private'}) +
@@ -69,6 +69,31 @@ test('Start at EOF, handle split writes, ignore success and malformed records', 
   await read(+time)
   await read(+time)
   assert.deepEqual(found, [request])
+})
+
+test('Selected supplier can hand off its own model or the original routing group', async t => {
+  for (const model of ['alternate/gpt-6.3-astra', 'group/coding']) {
+    const {home, file, log} = await fixture(t, model)
+    const usage = path.join(home, 'usage.jsonl')
+    const rejected = {...row, provider: 'alternate', req: model}
+    assert.equal(candidate(rejected, +time), undefined)
+    assert.equal(candidate({...rejected, req: 'alternate;bad/model'}, +time, 'alternate'), undefined)
+    await writeFile(usage, '')
+    const found = []
+    const read = followUsage(usage, event => found.push(event))
+    await appendFile(usage, [row, rejected].map(value => JSON.stringify(value) + '\n').join(''))
+    await read(+time, 'alternate')
+    assert.deepEqual(found, [{...request, provider: 'alternate', model}])
+
+    const alternateLimit = limit.replace('pirten: ', '')
+    await writeFile(file, log + ended('HTTP 400: invalid request'))
+    assert.equal(await transfer(home, found[0], () => assert.fail('unexpected launch')), 'skipped')
+    await writeFile(file, log + ended(alternateLimit))
+    assert.equal(await transfer(home, found[0], (turn, brief, saved) => {
+      const args = terminalArgs(turn, brief, saved, ['codex.exe'])
+      assert.equal(args[args.indexOf('-m') + 1], model)
+    }), 'launched')
+  }
 })
 
 test('Concurrent and repeated events produce one launch, with a local brief only', async t => {
@@ -168,7 +193,7 @@ test('Only a full read followed by model activity deletes the brief, and the cha
   const successes = []
   const poll = followUsage(usage, () => assert.fail('unexpected launch'), session => successes.push(session))
   await appendFile(usage, JSON.stringify({...row, session:reader, native_session:reader, status:200, upstream_status:200}) + '\n')
-  await poll(+time)
+  await poll(+time, 'alternate')
   assert.deepEqual(successes, [reader])
   assert.equal(await cleanupReadBrief(home, reader), 'removed')
   assert.equal(await cleanupReadBrief(home, reader), 'absent')
