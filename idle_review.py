@@ -719,20 +719,22 @@ def deliver(home, codex, file, target, prompt, claim, current):
     lock = locks / (target.thread + ".lock")
     pid = same_tab.codex_owner(lock)
     # The visible CLI can only be used for an exclusively owned main thread.
-    if pid and target.cli and not target.parent and surface(home, target.thread) != "desktop" \
+    if pid and target.cli and not target.parent and surface(home, target.thread) not in ("desktop", "shared") \
             and same_tab.codex_owner(file) == pid:
         same_tab.kernel.FreeConsole()
-        if not same_tab.kernel.AttachConsole(pid):
+        if same_tab.kernel.AttachConsole(pid):
+            try:
+                def ready():
+                    return current() and same_tab.codex_owner(file) == pid
+                if same_tab.input_status(pid, locks, lock, target.model, ready) or not claim():
+                    return "busy"
+                sent = same_tab.submit(pid, locks, lock, target.model, prompt, ready)
+                return "submitted" if sent else "unconfirmed"
+            finally:
+                same_tab.kernel.FreeConsole()
+        # A CLI successor may now be owned by the daemon, which has no console.
+        if not surface(home, target.thread):
             return "busy"
-        try:
-            def ready():
-                return current() and same_tab.codex_owner(file) == pid
-            if same_tab.input_status(pid, locks, lock, target.model, ready) or not claim():
-                return "busy"
-            sent = same_tab.submit(pid, locks, lock, target.model, prompt, ready)
-            return "submitted" if sent else "unconfirmed"
-        finally:
-            same_tab.kernel.FreeConsole()
     rpc = AppServer(codex, bool(pid))
     try:
         return direct_review(rpc, target, prompt, claim, bool(pid), file)

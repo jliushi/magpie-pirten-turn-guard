@@ -111,6 +111,8 @@ test('restarting around an unknown 400 recovers only a fresh, unsuperseded failu
   }
   assert.deepEqual(await recover([row, row, {...row, kind:'collab_spawn'}]), [event])
   assert.deepEqual(await recover([row], +time + 61000), [])
+  const limited = {...row, err:limit}
+  assert.deepEqual(await recover([limited, {...row, status:200}]), [candidate(limited, +time, row.provider)])
   for (const patch of [{status:200}, {status:499}, {blocked:true}, {provider:'other'}, {agent:'pirten_guard'}]) {
     assert.deepEqual(await recover([row, {...row, ...patch}]), [])
   }
@@ -372,7 +374,7 @@ test('Upgrading mid-chain removes copied references and injected rules even afte
   }), 'launched')
 })
 
-test('a limit with fewer than three replies stops only the unattended handoff chain', async t => {
+test('limits continue immediately while repeated ordinary errors stop an unattended chain', async t => {
   const {home, file, log} = await fixture(t)
   let saved
   await transfer(home, request, (turn, brief, path) => { saved = path })
@@ -381,13 +383,13 @@ test('a limit with fewer than three replies stops only the unattended handoff ch
   const start = log.replace(id, reader).replace(user('继续检查，不要推送'),
     user(branchPrompt) + reply + user(promptFor(id, saved)))
   const incoming = {...request, id: reader}
-  await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended(limit))
+  await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended('ordinary failure'))
   assert.equal(await transfer(home, incoming, () => assert.fail('unexpected launch')), 'early-limit')
   await writeFile(file.replace(id, reader), start + reply.repeat(2) + ended('unknown'))
   assert.equal(await transfer(home, {...incoming, stopOnRejection:false}, () => assert.fail('loop')), 'early-limit')
   assert.equal(await isStopped(home), false)
   await assert.rejects(readFile(path.join(home, 'pirten-handoff', reader, 'brief.json')), {code:'ENOENT'})
-  await writeFile(file.replace(id, reader), start + reply.repeat(3) + ended(limit))
+  await writeFile(file.replace(id, reader), start + ended(limit))
   assert.equal(await transfer(home, incoming, () => 'launched'), 'launched')
 })
 

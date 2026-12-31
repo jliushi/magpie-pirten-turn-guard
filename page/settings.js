@@ -34,16 +34,16 @@ const reasons = {
 }
 
 const clients = {
-  cli: ['独立终端', '原标签页接续'],
-  shared: ['终端 · 共用后台', '原标签页接续'],
+  cli: ['独立终端', '优先原标签页接续'],
+  shared: ['终端 · 共用后台', '优先原标签页接续'],
   desktop: ['Codex 桌面端', '新会话接续']
 }
 const deliveryIssues = {
   'app-server-profile': '新会话设置与原会话不一致，已停止本次交接。',
-  'app-server-failed': '未能准备新会话，请检查本机 Codex。',
+  'app-server-failed': '正在重试准备接续会话。',
   'desktop-not-opened': '桌面端未确认打开新会话。',
-  'resume-unconfirmed': '终端未确认切换到新会话。',
-  'same-tab-not-ready': '无法确认原标签页，已停止本次交接。',
+  'resume-unconfirmed': '等待确认交接消息，正在重试打开同一会话。',
+  'same-tab-not-ready': '正在后台接续。',
   'early-limit': '新会话很快再次报错，已停止这条接续。'
 }
 
@@ -51,8 +51,10 @@ function renderClient(current, paused) {
   const client = current && runtime?.watching && clients[runtime.client]
   const box = document.querySelector('#client')
   box.hidden = !client
-  document.querySelector('#review-unavailable').hidden =
-    !current || !options.idleReview || runtime?.reviewAvailable !== false
+  const reviewIssue = document.querySelector('#review-unavailable')
+  const missingPython = runtime?.reviewAvailable === 'python-missing'
+  reviewIssue.hidden = !current || !options.idleReview || (!missingPython && runtime?.reviewAvailable !== false)
+  reviewIssue.textContent = missingPython ? '空闲审查需要 Python 3 启动器。' : '暂时找不到 Codex，仅记录回复次数。'
   if (!client) return
   box.dataset.mode = paused ? 'paused' : runtime.client
   document.querySelector('#client-name').textContent = client[0]

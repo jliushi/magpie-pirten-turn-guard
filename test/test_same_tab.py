@@ -1630,6 +1630,15 @@ class ResumeReplay(unittest.TestCase):
                 self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'][:after])
                 self.assertNotEqual(result, 0)
 
+    def test_sidebar_focus_after_resume_keeps_enter_out_of_the_sidebar(self):
+        def send(pid, text):
+            self.send(pid, text)
+            _, rows, footer = with_sidebar(self.frame)
+            self.frame = (26, rows, footer)
+        with patch.object(tab, "send", side_effect=send):
+            self.assertEqual(self.resume(), tab.HANDOFF_UNCONFIRMED)
+        self.assertEqual(self.sent, ["/resume " + SUCCESSOR])
+
     def test_types_one_command_and_waits_for_the_thread(self):
         self.assertEqual(self.resume(), 0)
         self.assertEqual(self.sent, ["/resume " + SUCCESSOR, "\r"])
@@ -1720,6 +1729,13 @@ class ResumeReplay(unittest.TestCase):
         self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer), MODEL, check_error=True), 0)
         self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], ["", "other/model · x · y"]), MODEL), tab.WRONG_MODEL)
         self.assertEqual(tab.composer_status((2, [ERROR, "", EMPTY], footer + ["  草稿"]), MODEL), tab.LAYOUT)
+
+    def test_long_title_keeps_the_controls_at_the_bottom(self):
+        footer = ["", "  pirten/example xhigh · C:/work · 【Pirten", "  自动接续", "  任务编号",
+                  "  读取交接文件", "  会话标题", WARNING]
+        for extra, expected in [([], 0), (["› 正在输入"], tab.LAYOUT), (["  草稿"], tab.LAYOUT)]:
+            frame = (2, [ERROR, "", EMPTY], footer + extra)
+            self.assertEqual(tab.composer_status(frame, MODEL, check_error=True), expected)
 
     def test_status_row_that_wraps_after_the_separator(self):
         footer = ["", "  pirten/example xhigh ·", "  ~\\AppData\\work · PG-SRC", "  [[400]]", WARNING]

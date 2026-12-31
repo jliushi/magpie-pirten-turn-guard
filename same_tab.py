@@ -335,8 +335,18 @@ def wrapped_status(footer):
         if not line.strip():
             break
         block.append(line)
-    return (len(block) == sum(bool(line.strip()) for line in footer) and len(block) <= 4
-            and len(list(status_heads(block))) < len(block) and status_rows(block))
+    if not block or len(block) != sum(bool(line.strip()) for line in footer):
+        return False
+    # Long titles may wrap over any number of lines. The shortcut or warning
+    # closes that title. Text after those controls is outside the footer.
+    if not MODEL_STATUS.fullmatch(block[0].strip()):
+        return False
+    for index, line in enumerate(block[1:], 1):
+        if line.lstrip().startswith(("›", "■", "→", "enter ")):
+            return False
+        if "? for shortcuts" in line or "f2 to view" in line or line.strip() == "← for agents":
+            return index > 1 and all(known_status_row(row) for row in block[index:])
+    return False
 
 
 def parked_composer(x, rows, footer, expected=None):
@@ -1010,7 +1020,9 @@ def finish_replacement(pid, locks, new_lock, model, prompt, question, marker=Non
 
 def resume_echoed(frame, command):
     """The composer holds exactly the command, with only status rows below it."""
-    _, rows, footer = conversation(frame)
+    x, rows, footer = conversation(frame)
+    if x < 0 or not rows:
+        return False
     lines = rows + footer
     start = next((i for i in reversed(range(len(lines))) if lines[i].lstrip().startswith("› ")), None)
     if start is None:
@@ -1019,14 +1031,14 @@ def resume_echoed(frame, command):
     while end < len(lines) and lines[end].strip():
         end += 1
     typed = lines[start].lstrip()[2:] + "".join(lines[start + 1:end])
-    return "".join(typed.split()) == "".join(command.split()) and status_rows(lines[end:])
+    return start < len(rows) <= end and "".join(typed.split()) == "".join(command.split()) and status_rows(lines[end:])
 
 
 def resume_picker(frame):
     """Only confirm /resume's directory question with the session directory highlighted."""
-    _, rows, footer = conversation(frame)
+    x, rows, footer = conversation(frame)
     lines = [" ".join(row.split()) for row in rows + footer if row.strip()]
-    return (bool(lines) and lines[-1].startswith("enter continue") and "Working directory · resume" in lines
+    return (x >= 0 and bool(lines) and lines[-1].startswith("enter continue") and "Working directory · resume" in lines
             and any(line.startswith("› 1. Use session directory (") for line in lines))
 
 
@@ -1166,7 +1178,7 @@ def resume_successor(pid, locks, model, successor, current, source=None, *, daem
     status = composer_status(frame, model, check_error=True, verified=bool(source))
     if status:
         return status
-    if not claim_typing():
+    if delivery_cancelled() or not claim_typing():
         return CHANGED
     command = "/resume " + successor
     send(pid, command)
@@ -1329,7 +1341,9 @@ def report_frame(pid, model, reason):
 
 
 def main(saved, model, prompt, question=None):
-    sid = saved.parent.name
+    sid, separator, key = saved.parent.name.partition(".")
+    if separator and not re.fullmatch(r"[0-9a-f]{24}", key):
+        return BUSY
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
     if not prompt.startswith("【Pirten 自动接续 " + sid + "】") or any(c in prompt for c in "\r\n\x00"):

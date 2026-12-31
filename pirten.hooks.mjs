@@ -1,12 +1,12 @@
-import { createReadStream, statSync } from 'node:fs'
+import { createReadStream, existsSync, statSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
-import { candidate, cleanupReadBrief, findRollout, isLocalCodexUsage, selectedProviders, threadSurface } from './handoff.mjs'
-import { findCodex, recoverFocus, transfer } from './launch.mjs'
+import { candidate, cleanupReadBrief, findRollout, isLocalCodexUsage, selectedProviders, surfaceFile, threadSurface } from './handoff.mjs'
+import { findCodex, recoverFocus, recoverPending, transfer } from './launch.mjs'
 import { findDesktopCodex } from './successor.mjs'
 import { startStatus } from './runtime.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
@@ -20,9 +20,15 @@ function logError(error) {
   console.warn('[pirten-handoff]', /^[a-zA-Z_-]+$/.test(code) ? code : 'read-error')
 }
 
-// Start at EOF on the first live request. The usage file is appended at response time.
-// No request or response is modified. The watcher stops when traffic goes idle.
-export function followUsage(file, consume, onSuccess, onFailure) {
+// An idle review and a background continuation share an agent name. Only
+// the latter has a recorded successor and a matching handoff in its history.
+function isSuccessor(root, row) {
+  return row?.agent === 'pirten_guard' && isLocalCodexUsage(row, {includeGuard: true}) &&
+    existsSync(surfaceFile(root, row.session))
+}
+
+// Start at EOF. The usage file is appended at response time.
+export function followUsage(file, consume, onSuccess, onFailure, root = home) {
   let offset = 0
   try { offset = statSync(file).size } catch (error) {
     if (error.code !== 'ENOENT') throw error
@@ -54,10 +60,11 @@ export function followUsage(file, consume, onSuccess, onFailure) {
         const selected = provider instanceof Set ? (provider.has(row?.provider) && row.provider) : provider
         // Judge a rejection before this row can schedule another continuation.
         if (row?.status >= 400 && await onFailure?.(row)) continue
-        const request = candidate(row, now, selected)
+        const background = isSuccessor(root, row)
+        const request = candidate(row, now, selected, background)
         if (request) consume(request)
         // A routed handoff can finish reading its brief on a different provider.
-        if (row?.status === 200 && !row.kind && isLocalCodexUsage(row)) {
+        if (row?.status === 200 && !row.kind && (background || isLocalCodexUsage(row))) {
           onSuccess?.(row.session)
         }
       }
@@ -167,10 +174,19 @@ export function reviewLauncher(launch, lookup = findCodex, bundled = findDesktop
   }
 }
 
-const review = reviewScheduler(reviewLauncher(codex =>
+const startReview = reviewLauncher(codex =>
   spawn(python, ['-3', '-I', '-B', idleHelper, ...codex],
     {windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']}), findCodex, findDesktopCodex,
-  found => { observed.reviewAvailable = found; refreshStatus?.() }))
+  found => { observed.reviewAvailable = found; refreshStatus?.() })
+
+const review = reviewScheduler(() => {
+  if (!existsSync(python)) {
+    observed.reviewAvailable = 'python-missing'
+    return
+  }
+  if (observed.reviewAvailable === 'python-missing') delete observed.reviewAvailable
+  return startReview()
+})
 
 let timer, until, settings, recovering
 const pending = new Map()
@@ -209,28 +225,27 @@ export function handoffDelay(ended, seconds, now = Date.now()) {
 
 function schedule(request) {
   if (!settings.enabled || !settings.providers.has(request.provider)) return
-  const prior = running.get(request.id)
-  if (prior && prior.ended >= request.ended) return
-  if (prior) prior.controller.abort()
-  clearTimeout(pending.get(request.id))
+  // A different turn in the same source session can fail while this one is
+  // still opening. The on-disk turn lock also deduplicates across hosts.
+  const key = request.id + ':' + request.ended
+  if (pending.has(key) || running.has(key)) return
+  const delay = request.retry ? Math.min(60000, 5000 * request.retry) : handoffDelay(request.ended, settings.delaySeconds)
   const task = setTimeout(async () => {
-    // Wait for the previous turn to release its launch.lock. A second 400
-    // from a real follow-up must not be lost as a duplicate.
-    if (prior?.done) await prior.done.catch(() => {}) // logged by the original job
-    if (pending.get(request.id) !== task) return
-    pending.delete(request.id)
+    if (pending.get(key) !== task) return
+    pending.delete(key)
     if (!settings.enabled || !settings.providers.has(request.provider)) return
-    const job = { ended: request.ended, controller: new AbortController(), provider: request.provider }
-    running.set(request.id, job)
+    const job = {controller: new AbortController(), provider: request.provider}
+    running.set(key, job)
+    let retry = false
     try {
       if (settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop)) {
         console.info('[pirten-handoff]', request.id.slice(0, 8), 'stopped-after-rejection')
         return
       }
-      job.done = transfer(home, { ...request, signal: job.controller.signal,
+      const status = await transfer(home, { ...request, signal: job.controller.signal,
         resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
         active: () => !job.controller.signal.aborted && settings.enabled && settings.providers.has(request.provider) })
-      const status = await job.done
+      retry = status === 'app-server-failed'
       if (request.id === recentSession && ['app-server-profile', 'app-server-failed', 'resumed', 'desktop', 'desktop-not-opened',
         'early-limit', 'resume-unconfirmed', 'same-tab-not-ready'].includes(status)) {
         observed.delivery = status
@@ -240,10 +255,11 @@ function schedule(request) {
     } catch (error) {
       logError(error)
     } finally {
-      if (running.get(request.id) === job) running.delete(request.id)
+      running.delete(key)
+      if (retry && !job.controller.signal.aborted) schedule({...request, retry: (request.retry || 0) + 1})
     }
-  }, handoffDelay(request.ended, settings.delaySeconds))
-  pending.set(request.id, task)
+  }, delay)
+  pending.set(key, task)
 }
 
 async function judge(row) {
@@ -263,8 +279,8 @@ async function judge(row) {
   return true
 }
 
-// On restart, recover a recent upstream failure only when it is still the
-// latest request in that thread. A success or cancellation supersedes it.
+// Keep confirmed limit events independently of newer activity. For other
+// errors, only the most recent request is a restart candidate.
 export async function rescan(file, judgeRow, since, limit = 256 * 1024, providers = new Set(), now = Date.now()) {
   const recent = new Map()
   let handle
@@ -284,8 +300,8 @@ export async function rescan(file, judgeRow, since, limit = 256 * 1024, provider
       if (row.kind || !isLocalCodexUsage(row, {includeGuard:true})) continue
       recent.delete(row.session)
       if (blocked || !providers.has(row.provider)) continue
-      const request = candidate(row, now, row.provider)
-      if (request) recent.set(row.session, request)
+      const request = candidate(row, now, row.provider, isSuccessor(home, row))
+      if (request) recent.set(request.limit ? row.session + ':' + request.ended : row.session, request)
     }
     return [...recent.values()]
   } finally {
@@ -313,15 +329,6 @@ export function onRequest(_body, ctx) {
     review(ctx.options)
     if (ctx.session && !ctx.kind) void observe(ctx.session).catch(logError)
   }
-  // A new turn takes priority over a delayed transfer, even if the new turn
-  // goes to a different model and hasn't appeared in the usage log yet.
-  if (ctx.session && !ctx.kind) {
-    recovering?.add(ctx.session)
-    clearTimeout(pending.get(ctx.session))
-    pending.delete(ctx.session)
-    const job = running.get(ctx.session)
-    if (job) job.controller.abort()
-  }
   const providers = selectedProviders(ctx.options)
   settings = {
     providers,
@@ -341,17 +348,16 @@ export function onRequest(_body, ctx) {
   if (timer) return
   try {
     const readNew = followUsage(usage, schedule, scheduleCleanup, judge)
-    const active = new Set(ctx.kind ? [] : [ctx.session])
+    const active = {}
     recovering = active
     const since = Math.max(Date.now() - 600_000, Number(settings.resumeAfterStop) || 0)
     void rescan(usage, judge, since, undefined, providers).catch(logError).then(async (recent = []) => {
       // The saved focus wait pins the original writer. Prefer it over a
       // simultaneous discovery of the same failure in the usage log.
-      const requests = [...await recoverFocus(home, providers), ...recent]
+      const requests = [...await recoverFocus(home, providers),
+        ...await recoverPending(home, providers, settings.resumeAfterStop), ...recent]
       if (recovering !== active) return
-      for (const request of requests) {
-        if (!active.has(request.id) && !pending.has(request.id) && !running.has(request.id)) schedule(request)
-      }
+      for (const request of requests) schedule(request)
     }).catch(logError).finally(() => {
       if (recovering === active) recovering = undefined
     })

@@ -2,6 +2,7 @@
   "name": "magpie-pirten-turn-guard",
   "version": "1.11.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "description": "Pirten百轮守护 · Codex CLI 和桌面端在上游 HTTP 400 导致任务中断时自动接续一次。",
   "keywords": ["magpie-plugin", "magpie", "pirten", "codex", "windows-terminal"],
@@ -9,7 +10,7 @@
     "type": "git",
     "url": "https://github.com/jliushi/magpie-pirten-turn-guard.git"
   },
-  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "successor.mjs", "stop.mjs", "runtime.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md"],
+  "files": ["pirten.hooks.mjs", "privacy.middleware.mjs", "handoff.mjs", "launch.mjs", "successor.mjs", "stop.mjs", "runtime.mjs", "same_tab.py", "idle_review.py", "page/index.html", "page/providers.html", "page/settings.js", "page/settings.css", "README.md", "LICENSE"],
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {

@@ -55,16 +55,21 @@ export function isModelRoute(model) {
   return typeof model === 'string' && /^[\w.-]+(?:\/[\w.-]+)+$/.test(model)
 }
 
+function isLimitError(text) {
+  return /(?:累计调用已达|当前会话已达)\s*100\s*(?:次|轮)上限|上下文已接近\s*250\s*K\s*上限/i.test(text || '')
+}
+
 // Match the supplier that served the request and keep the model Codex asked for.
-export function candidate(row, now, provider) {
-  if (!provider || row?.kind || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row) || row.provider !== provider ||
+export function candidate(row, now, provider, includeGuard = false) {
+  if (!provider || row?.kind || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row, {includeGuard}) || row.provider !== provider ||
       row.status !== 400 || row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const startedAt = Date.parse(row.t)
   const ended = startedAt + Number(row.ms)
   if (!Number.isFinite(ended) || ended < startedAt || Math.abs(now - ended) > 60 * seconds) return
-  return { id: row.session, provider, model, startedAt, ended }
+  return { id: row.session, provider, model, startedAt, ended, limit: isLimitError(row.err),
+    ...(row.agent === 'pirten_guard' && {background: true}) }
 }
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
@@ -163,9 +168,38 @@ function digest(text) {
   return createHash('sha256').update(text).digest('hex')
 }
 
+// The same source may hit the limit in multiple turns. The receiving thread
+// keeps the key of its own immutable snapshot, even after a later handoff.
+export function handoffFolder(home, source, key) {
+  if (!sessionId.test(source) || (key !== undefined && !/^[a-f0-9]{24}$/.test(key))) throw new Error('bad-handoff')
+  return path.join(home, 'pirten-handoff', key ? source + '.' + key : source)
+}
+
+export async function turnKey(home, source, turn) {
+  // An upgrade must recognize a thread the old host already prepared.
+  try {
+    const prior = JSON.parse(await readFile(path.join(handoffFolder(home, source), 'successor.json'), 'utf8'))
+    if (prior.turn === turn && sessionId.test(prior.thread)) return
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  return digest(turn).slice(0, 24)
+}
+
+async function readerFolder(home, source, reader) {
+  try {
+    const link = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
+    if (link.key !== undefined && link.source !== source) throw new Error('bad-handoff')
+    return handoffFolder(home, source, link.key)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return handoffFolder(home, source)
+  }
+}
+
 async function previousBrief(home, id, cwd, reader, recorded) {
   if (!sessionId.test(id)) return
-  const folder = path.join(home, 'pirten-handoff', id)
+  const folder = await readerFolder(home, id, reader)
   let body
   try {
     body = await readFile(path.join(folder, 'brief.json'), 'utf8')
@@ -204,7 +238,7 @@ export async function cleanupReadBrief(home, reader) {
       if (!sessionSurface(meta, reader)) return 'unrelated'
     }
     if (recorded.size && record.type === 'token_usage_record') {
-      const folder = path.join(home, 'pirten-handoff', parent)
+      const folder = await readerFolder(home, parent, reader)
       const saved = path.join(folder, 'brief.json')
       const lock = path.join(folder, 'launch.lock')
       try {
@@ -247,8 +281,14 @@ export async function readHandoff(home, file, request) {
   let meta, surface, turn, started, turnStart, end, parent, line = 0, replies = 0
   const recorded = new Set()
   const user = [], progress = [], proposed = new Set()
-  let changedFiles, applied
-  let lastTool, lastCommand
+  let changedFiles, applied, advanced = false
+  let lastTool, lastCommand, idleReview = false
+  function matchesFailure() {
+    const at = Date.parse(end?.timestamp)
+    return Boolean(meta && started && end?.payload.error && started === end.payload.turn_id &&
+      turn?.turn_id === started && turn.model === request.model && turnStart <= request.ended &&
+      at >= (request.startedAt ?? request.ended - 10 * seconds) && Math.abs(at - request.ended) <= 10 * seconds)
+  }
   for await (const raw of lines) {
     line++
     if (!raw.trim()) continue
@@ -256,6 +296,16 @@ export async function readHandoff(home, file, request) {
     // Codex may still be writing the last line.
     try { record = JSON.parse(raw) } catch { continue }
     const p = record.payload
+    // Correlate the gateway error with its own completed turn. A later message
+    // belongs to the next turn and must never enter the earlier brief.
+    if (end && request.queue !== false && matchesFailure()) {
+      const lateExit = record.type === 'event_msg' && p.type === 'item_completed' &&
+        p.item?.type === 'CommandExecution' && p.turn_id === started && Number.isInteger(p.item.exit_code)
+      if (!lateExit && !(record.type === 'event_msg' && bookkeeping.has(p.type))) {
+        advanced = true
+        break
+      }
+    }
     if (record.type === 'session_meta') {
       meta = p
       surface = await threadSurface(home, meta, request.id)
@@ -297,6 +347,7 @@ export async function readHandoff(home, file, request) {
     if (parent) collectBriefs(p, parent, recorded)
     if (p.type === 'message' && p.role === 'user') {
       const text = userText(p)
+      if (text) idleReview = idleReviewPrompt.test(text)
       const match = text.match(handoffTag)
       // Only discard the branch check when the following message proves
       // this is one of our handoffs. A standalone branch question is real work.
@@ -331,16 +382,14 @@ export async function readHandoff(home, file, request) {
   }
   // The gateway supplies the upstream status. Codex must independently record
   // a failed final turn. The supplier's message may be empty or absent.
-  const stoppedAt = Date.parse(end?.timestamp)
-  if (!meta || !turn || !started || !end?.payload.error || started !== end.payload.turn_id ||
-      turn.turn_id !== started || turn.model !== request.model || turnStart > request.ended ||
-      !Number.isFinite(stoppedAt) || stoppedAt < request.startedAt ||
-      Math.abs(stoppedAt - request.ended) > 10 * seconds) return
+  if (!matchesFailure()) return
+  if (request.background && (meta.originator !== 'pirten_guard' || !parent || idleReview)) return
 
   const cwd = turn.cwd || meta.cwd
   // Only count replies after the handoff. The optional branch check precedes
   // it, and an automatic review is not a user taking over this chain.
-  const earlyLimit = Boolean(parent) && !user.length && replies < 3
+  const limit = request.limit || isLimitError(end.payload.error.message)
+  const earlyLimit = Boolean(parent) && !user.length && replies < 3 && !limit
   const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, cwd, meta.id, recorded)
   if (parent && !prior) return
@@ -364,7 +413,7 @@ export async function readHandoff(home, file, request) {
   }
   // The service tier and active profile are recorded separately from turn_context.
   if (applied) turn = {...turn, applied}
-  return { brief, turn, version, surface, earlyLimit }
+  return { brief, turn, version, surface, earlyLimit, advanced }
 }
 
 export function promptFor(id, briefFile) {

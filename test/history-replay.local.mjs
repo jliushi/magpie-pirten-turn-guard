@@ -1,14 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { findRollout, readHandoff } from '../handoff.mjs'
+import { findRollout, handoffFolder, readHandoff, surfaceFile } from '../handoff.mjs'
 import { onProvider } from '../privacy.middleware.mjs'
 import { helperResult, launchHandoff, launchPending, transfer } from '../launch.mjs'
 import { followUsage, handoffDelay } from '../pirten.hooks.mjs'
 import { supplierStop } from '../stop.mjs'
+import { successorFor } from '../successor.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usageFile = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -152,23 +153,103 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
   if (paths.size <= 80) {
     for (const name of paths) assert.ok(result.brief.files.includes(name), label + ' 摘要遗漏成功修改的文件')
   }
-  // A receipt is bound to the original cwd. Only standalone launches can
-  // be moved to an empty directory without changing their chain of trust.
+  // Reuse the original parent receipt and cwd. Only the isolated copy is
+  // writable. The launcher and the queue below are in-memory stand-ins.
+  const copyLocal = async (from, to) => {
+    try {
+      await mkdir(path.dirname(to), {recursive:true})
+      await copyFile(from, to)
+      if (to === surfaceFile(root, row.session)) return JSON.parse(await readFile(to, 'utf8'))
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
+  }
+  const link = await copyLocal(surfaceFile(codexHome, row.session), surfaceFile(root, row.session))
   if (parent) {
-    assert.ok(!checkLaunch, 'expected a standalone source for the full console replay')
+    for (const name of ['brief.json', 'launch.lock']) {
+      await copyLocal(path.join(handoffFolder(codexHome, parent, link?.key), name),
+        path.join(handoffFolder(root, parent, link?.key), name))
+    }
+  } else {
+    for (const record of records) {
+      if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
+      if (record.payload.type === 'thread_settings_applied' && record.payload.thread_id === row.session &&
+          record.payload.thread_settings.cwd === result.brief.cwd) record.payload.thread_settings.cwd = root
+    }
+    await writeFile(file, serialize(records))
+  }
+  // The recorded 14:41 rejection came after two replies and no intervening
+  // question. The next one at 14:42 followed a new question.
+  if (row.session.startsWith('01a2b63b-') && row.t.startsWith('2026-12-27T14:41:57')) {
+    const after = records.slice(records.findLastIndex(record => record.type === 'response_item' &&
+      record.payload.role === 'user' && record.payload.content.some(part => part.text?.startsWith('【Pirten 自动接续')))+1)
+    assert.equal(after.filter(record => record.type === 'token_usage_record').length, 2)
+    assert.equal(after.some(record => record.type === 'response_item' && record.payload.role === 'user'), false)
+    assert.equal(sampleLabel(row), 'invalid history reference')
+    const forbidden = () => assert.fail('early failure started a second chain')
+    assert.equal(await transfer(root, request, forbidden, forbidden, forbidden), 'early-limit')
     return false
   }
-  for (const record of records) {
-    if (record.type === 'session_meta' || record.type === 'turn_context') record.payload.cwd = root
-  }
-  await writeFile(file, serialize(records))
   if (checkLaunch) return await checkLaunch(root, request, result)
-  let launches = 0
+  let launches = 0, prepared = 0, submitted = 0, consumed = 0
   const queued = '01a2c74f-c3b6-7990-99bd-280cc8aff729'
+  const queue = []
+  const created = new Date(parseInt(queued.replaceAll('-', '').slice(0, 12), 16))
+  const date = [created.getFullYear(),created.getMonth()+1,created.getDate()].map(n => String(n).padStart(2,'0'))
+  const dir = path.join(root, 'sessions', ...date)
+  const target = path.join(dir, 'rollout-replayed-' + queued + '.jsonl')
+  await mkdir(dir, {recursive:true})
   const prepare = async (home, input) => {
+    assert.equal(++prepared, 1)
     assert.equal(input.turn.model, request.model)
     assert.ok(input.prompt.startsWith('【Pirten 自动接续 ' + row.session + '】'))
-    return {thread: queued, started: false}
+    // Simulate only the local RPC peer. Exercise the real queue, saved id,
+    // and recovery logic even when the server dies before acknowledging add.
+    const {turn, brief} = input
+    const settings = turn.applied || {}
+    const policy = turn.sandbox_policy
+    const sandbox = {type:{'read-only':'readOnly', 'workspace-write':'workspaceWrite',
+      'danger-full-access':'dangerFullAccess'}[policy.type]}
+    if (policy.type !== 'danger-full-access') sandbox.networkAccess = policy.network_access ?? false
+    if (policy.type === 'workspace-write') {
+      sandbox.writableRoots = policy.writable_roots ?? []
+      sandbox.excludeTmpdirEnvVar = policy.exclude_tmpdir_env_var ?? false
+      sandbox.excludeSlashTmp = policy.exclude_slash_tmp ?? false
+    }
+    const profile = {thread:{id:queued, source:'vscode', originator:'pirten_guard'}, model:turn.model,
+      modelProvider:'magpie', cwd:brief.cwd, approvalPolicy:turn.approval_policy, approvalsReviewer:turn.approvals_reviewer,
+      reasoningEffort:turn.effort, serviceTier:settings.service_tier, runtimeWorkspaceRoots:settings.runtime_workspace_roots,
+      disabledPluginIds:settings.disabled_plugin_ids, activePermissionProfile:settings.active_permission_profile}
+    const open = (_, env, work, shared) => work({async call(method, params) {
+      if (method === 'thread/start') return {...profile, sandbox}
+      assert.equal(params.threadId, queued)
+      if (method === 'thread/inject_items') return {}
+      if (method === 'thread/settings/update') {
+        profile.activePermissionProfile = {id:params.permissions}
+        profile.sandbox = params.sandboxPolicy || sandbox
+        await writeFile(target, serialize([{type:'turn_context',payload:turn},
+          {type:'event_msg',payload:{type:'thread_settings_applied', thread_id:queued, thread_settings:settings}}]))
+        return {}
+      }
+      if (method === 'thread/queue/list') return {data:queue.slice()}
+      if (method === 'thread/queue/add') {
+        submitted++
+        const saved = path.join(handoffFolder(root, request.id, input.key), 'successor.json')
+        assert.equal(JSON.parse(await readFile(saved, 'utf8')).thread, queued)
+        queue.push({id:'saved', ...params})
+        throw new Error('app-server-closed')
+      }
+      assert.equal(method, 'thread/resume')
+      if (shared) {
+        const text = queue.shift().input[0].text
+        assert.equal(text, input.prompt)
+        await appendFile(target, serialize([{type:'response_item',payload:{type:'message',role:'user',
+          content:[{type:'input_text',text}]}}]))
+        consumed++
+      }
+      return profile
+    }})
+    return successorFor(home, input, ['offline'], open)
   }
   const launch = async (turn, brief, saved, options) => {
     assert.equal(options.successor, queued)
@@ -178,11 +259,17 @@ async function replayTurn(root, row, request, label, checkDuplicate, checkLaunch
     const stored = JSON.parse(await readFile(saved, 'utf8'))
     assert.equal(Object.hasOwn(stored, 'rollout'), false)
     assert.equal(Object.hasOwn(stored, 'sourceLog'), false)
-    return 'launched'
+    return 'python-missing'
   }
-  assert.equal(await transfer(root, request, launch, prepare), 'launched', label)
-  if (checkDuplicate) assert.equal(await transfer(root, request, launch, prepare), 'duplicate', label)
+  const desktop = () => { launches++; return 'desktop-not-opened' }
+  const run = () => transfer(root, request, launch, prepare, desktop, async () => {})
+  assert.equal(await run(), 'resumed', label)
+  if (checkDuplicate) assert.equal(await run(), 'duplicate', label)
+  assert.equal(prepared, 1, label)
   assert.equal(launches, 1, label)
+  assert.equal(submitted, 1, label)
+  assert.equal(consumed, 1, label)
+  assert.deepEqual(queue, [], label)
   return true
 }
 
@@ -208,7 +295,7 @@ try:
     def owner(file):
         return None if file.stem == successor and not case.loaded else 42
     case.time = int(sys.argv[4]) / 1000
-    prompt = "【Pirten 自动接续 " + saved.parent.name + "】离线回放"
+    prompt = "【Pirten 自动接续 " + saved.parent.name.split(".")[0] + "】离线回放"
     rows = [""] * 33 + ["■ " + sys.argv[5], "", replay.EMPTY]
     footer = ["", "  GPT-6.3 Astra · pirten xhigh fast · D:/demo 排查Pirten插件未生效及未接续原因",
               "  ← for agents · ? for shortcuts            ⚠ 1 warning · f2 to view"]
@@ -249,32 +336,31 @@ finally:
     const date = [created.getFullYear(), created.getMonth() + 1, created.getDate()].map(n => String(n).padStart(2,'0'))
     const dir = path.join(root, 'sessions', ...date)
     await mkdir(dir, {recursive:true})
-    let queued
+    let queued, activations = 0
     const prepare = async (home, input) => {
       assert.equal(queued, undefined)
       queued = input.prompt
-      return {thread, started:false}
-    }
-    const launch = async (...args) => {
-      const status = await launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
-      if (status === 'resumed') {
+      const activate = async () => {
+        activations++
         const received = {type:'response_item',payload:{type:'message',role:'user',content:[{type:'input_text',text:queued}]}}
         await writeFile(path.join(dir, 'rollout-test-' + thread + '.jsonl'), serialize([received]))
+        return true
       }
-      return status
+      return {thread, started:false, activate}
     }
+    const launch = (...args) => launchPending(...args, consoleReplay, ms => { clock += ms }, () => clock)
     const results = await Promise.all([transfer(root, request, launch, prepare), transfer(root, request, launch, prepare)])
     assert.deepEqual(results.sort(), ['duplicate', 'resumed'])
-    assert.ok(clock >= recoverAt)
-    assert.deepEqual(checks.at(-1), [0, 2])
-    assert.ok(checks.length > 1 && checks.slice(0, -1).every(([code, keys]) => code === 25 && keys === 0))
+    assert.ok(clock < recoverAt)
+    assert.equal(activations, 1)
+    assert.deepEqual(checks, [[25, 0]])
     await assert.rejects(readFile(path.join(root, 'pirten-handoff', request.id + '.focus.json')), {code:'ENOENT'})
-    t.diagnostic(label + ' wait=' + clock + 'ms, checks=' + checks.length + ', /resume=1, queued prompts=1, new tabs=0')
+    t.diagnostic(label + ' wait=' + clock + 'ms, background resumes=1, queued prompts=1, keys=0')
   })
 }
 
-test('Dec 30 10:47 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c4b2-', '10:47', 2000))
-test('Dec 30 17:08 limit waits in the original tab for verified focus', t => replayFocus(t, '01a2c607-', '17:08', 499000))
+test('Dec 30 10:47 limit continues while the original tab stays unfocused', t => replayFocus(t, '01a2c4b2-', '10:47', 2000))
+test('Dec 30 17:08 limit continues while the original tab stays unfocused', t => replayFocus(t, '01a2c607-', '17:08', 499000))
 
 
 // Labels are only for the replay report. New wording must enter the suite too.
@@ -293,15 +379,18 @@ for (const title of ['100-call', '250K', 'invalid history reference', 'other ups
     const expected = title !== 'explicit supplier stop'
     assert.ok(rows.length, '缺少本机历史 ' + title)
     const seen = new Set()
-    let duplicateChecks = 0
+    let duplicateChecks = 0, resumed = 0
     for (const row of rows) {
       const repeated = expected && seen.has(row.session)
       const simulated = await replay(row, expected, repeated)
+      if (simulated) resumed++
       if (repeated && simulated) duplicateChecks++
       seen.add(row.session)
     }
     if (title === '100-call') assert.ok(duplicateChecks > 0, '缺少重复的真实 400 回放')
-    t.diagnostic(title + ' rows=' + rows.length + ' duplicate checks=' + duplicateChecks)
+    if (title === '100-call' || title === '250K') assert.equal(resumed, rows.length)
+    t.diagnostic(title + ' rows=' + rows.length + ' resumed=' + resumed + ' lost ACKs recovered once=' + resumed +
+      ' duplicate checks=' + duplicateChecks)
   })
 }
 

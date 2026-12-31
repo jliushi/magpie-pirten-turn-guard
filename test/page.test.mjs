@@ -21,6 +21,9 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.equal(pkg.magpie.options.stopOnRejection, true)
   assert.match(html, /供应商返回 HTTP 400 时自动接续主会话/)
   assert.match(html, /插件会尝试接续一次.*报错内容可以为空/)
+  assert.equal(pkg.license, 'MIT')
+  assert.ok(pkg.files.includes('LICENSE'))
+  assert.match(await read('LICENSE'), /^MIT License/)
   assert.ok(pkg.files.includes('runtime.mjs'))
   assert.ok(!pkg.files.includes('page/runtime.css'))
   const intro = (await read('README.md')).split('## 主会话和子代理')[0]
@@ -410,8 +413,8 @@ test('the last observed client determines the method and stale data loses its li
   const {css} = await statusFiles(t)
   const page = await settingsPage({providers:['p2'], idleReview:true}, [{id:'p2'}], await css({watching:true}))
   assert.equal(page.element('#client').hidden, true)
-  for (const [client, name, method] of [['cli','独立终端','原标签页接续'],
-      ['shared','终端 · 共用后台','原标签页接续'], ['desktop','Codex 桌面端','新会话接续']]) {
+  for (const [client, name, method] of [['cli','独立终端','优先原标签页接续'],
+      ['shared','终端 · 共用后台','优先原标签页接续'], ['desktop','Codex 桌面端','新会话接续']]) {
     page.update(await css({client, watching:true, reviewAvailable:false}))
     assert.equal(page.element('#client-name').textContent, name)
     assert.equal(page.element('#client-method').textContent, method)
@@ -419,6 +422,10 @@ test('the last observed client determines the method and stale data loses its li
     assert.equal(page.element('#client-detail').hidden, true)
     assert.equal(page.element('#runtime-state').textContent, '正在监控')
   }
+  page.update(await css({watching:true, client:'cli', reviewAvailable:'python-missing'}))
+  assert.equal(page.element('#review-unavailable').hidden, false)
+  assert.match(page.element('#review-unavailable').textContent, /空闲审查需要 Python 3/)
+  assert.equal(page.element('#runtime-state').textContent, '正在监控')
   page.update(await css({watching:true, client:'cli', delivery:'app-server-profile'}))
   assert.match(page.element('#client-detail').textContent, /设置与原会话不一致/)
   page.update(await css({watching:true, client:'cli', at:Date.now()-90000}))

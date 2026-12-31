@@ -1,13 +1,13 @@
 import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
-import { mkdir, readFile, readdir, rm, stat, writeFile, unlink } from 'node:fs/promises'
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile, unlink } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
 import { isDeepStrictEqual, promisify } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isStopped } from './stop.mjs'
-import { branchPrompt, findRollout, isModelRoute, promptFor, readHandoff } from './handoff.mjs'
-import { findDesktopCodex, handoffStarted, openDesktopThread, successorFor } from './successor.mjs'
+import { branchPrompt, findRollout, handoffFolder, isModelRoute, promptFor, readHandoff, turnKey } from './handoff.mjs'
+import { findDesktopCodex, handoffStarted, openDesktopThread, successorFor, threadId } from './successor.mjs'
 
 const helper = fileURLToPath(new URL('./same_tab.py', import.meta.url))
 const python = path.join(process.env.SystemRoot || 'C:\\Windows', 'py.exe')
@@ -163,6 +163,9 @@ export async function launchPending(turn, brief, saved, options, launch = launch
     if (options.claimed?.()) return 'duplicate'
     if (!await options.current()) return 'session-changed'
     status = await launch(turn, brief, saved, options)
+    // The queue has an independent delivery path. Never wait for the user's
+    // cursor when another client can open the exact same thread.
+    if (options.singleAttempt) return status
     // The helper reports session-changed only before sending any keys.
     // A late command exit can change the file during its console wait.
     if (status === 'session-changed' && (watching || now() < pendingUntil) && await options.refresh?.()) continue
@@ -227,8 +230,29 @@ export async function launchDesktop(home, brief, thread, options, open = openDes
   return 'desktop-not-opened'
 }
 
+// Keep the original target and queue throughout a wait. A stop can withdraw
+// the handoff while sleeping, even between two attempts to reach the daemon.
+async function resumeElsewhere(home, brief, successor, allowed, pause, request) {
+  do {
+    // An unavailable daemon or an unconfirmed resume can both fall back to
+    // a standalone server. Each attempt rechecks the original queued item.
+    for (const shared of [true, false]) {
+      if (await handoffStarted(home, successor.thread, brief.source)) return 'resumed'
+      if (!await allowed()) return 'session-changed'
+      try {
+        await successor.activate(shared)
+      } catch {
+        if (shared) continue
+      }
+      if (await confirmHandoff(home, successor.thread, brief.source, pause, allowed)) return 'resumed'
+      if (!await allowed()) return 'session-changed'
+    }
+  } while (request.active?.())
+  return 'resume-unconfirmed'
+}
+
 export async function transfer(home, request, launch = launchPending, prepare = successorFor,
-    desktop = launchDesktop) {
+    desktop = launchDesktop, pause = sleep) {
   const file = await findRollout(home, request.id)
   if (!file) return 'missing'
   // Magpie may finish before Codex flushes task_complete. Only re-read
@@ -244,19 +268,22 @@ export async function transfer(home, request, launch = launchPending, prepare = 
   }
   if (request.active && !request.active()) return 'session-changed'
   if (!result) return 'skipped'
-  // A new thread failing immediately must never spawn an unattended loop,
-  // even with the separate global pause switch off.
+  // An ordinary error immediately after handoff must not create a loop.
   if (result.earlyLimit) return 'early-limit'
   const { turn, brief, surface } = result
   let { version } = result
   const recovery = request.focus
+  if (request.turn && request.turn !== turn.turn_id) return 'session-changed'
   if (recovery && (recovery.turn !== turn.turn_id || recovery.stoppedAt !== brief.stoppedAt)) return 'session-changed'
   if (!(await stat(brief.cwd)).isDirectory()) return 'missing-directory'
-  const folder = path.join(home, 'pirten-handoff', brief.source)
+  const queued = surface !== 'cli' || request.queue !== false
+  const key = queued && !recovery ? await turnKey(home, brief.source, turn.turn_id) : undefined
+  const folder = handoffFolder(home, brief.source, key)
   await mkdir(folder, { recursive: true, mode: 0o700 })
   const saved = path.join(folder, 'brief.json')
   const lock = path.join(folder, 'launch.lock')
   const owner = String(process.pid)
+  const pendingFile = path.join(folder, 'pending.json')
   const focusFile = path.join(home, 'pirten-handoff', brief.source + '.focus.json')
   const clearFocus = () => rm(focusFile, {force: true})
   async function saveFocus(pid) {
@@ -264,15 +291,20 @@ export async function transfer(home, request, launch = launchPending, prepare = 
     await writeFile(focusFile, JSON.stringify({owner, pid, provider: request.provider, model: turn.model,
       turn: turn.turn_id, stoppedAt: brief.stoppedAt}), {mode: 0o600})
   }
+  let released = false, keepPending = false
   async function release() {
+    if (released) return
     // cleanupReadBrief may already have replaced the PID with the receipt
     // for a reader that took over while this attempt was waiting.
     if (await readFile(lock, 'utf8') !== owner) return
-    if (existsSync(focusFile)) await clearFocus()
-    // Once a key or link was sent the lock stays: one handoff per old session.
-    if (!existsSync(unsentMarker(saved))) return
+    if (!key && existsSync(focusFile)) await clearFocus()
+    // With a saved target, retrying opens the same queue even after a link
+    // or key was sent. A legacy /new attempt has no such identity.
+    if (!queued && !existsSync(unsentMarker(saved))) return
+    if (key && !keepPending) await rm(pendingFile, {force: true})
     await rm(unsentMarker(saved), { force: true })
     await unlink(lock)
+    released = true
   }
   let reclaim = Boolean(recovery)
   if (!reclaim) {
@@ -285,10 +317,25 @@ export async function transfer(home, request, launch = launchPending, prepare = 
     }
   }
   if (reclaim) {
-    // A recovered wait must never recreate a consumed first-key marker.
-    if (!await abandoned(lock, unsentMarker(saved))) return 'duplicate'
+    // A completed transfer keeps its receipt. A pending transfer can resume
+    // after a host exit even if the old process consumed the first-key marker.
+    const proof = key ? pendingFile : unsentMarker(saved)
+    if (!await abandoned(lock, proof)) return 'duplicate'
     if (recovery && await readFile(lock, 'utf8') !== recovery.owner) return 'duplicate'
-    await writeFile(lock, owner, { mode: 0o600 })
+    // Serialize competing restarts, then recheck the owner under this claim.
+    const claimFile = path.join(folder, 'reclaim.lock')
+    try {
+      await writeFile(claimFile, owner, {flag: 'wx', mode: 0o600})
+    } catch (error) {
+      if (error.code === 'EEXIST') return 'duplicate'
+      throw error
+    }
+    try {
+      if (!await abandoned(lock, proof)) return 'duplicate'
+      await writeFile(lock, owner, { mode: 0o600 })
+    } finally {
+      await rm(claimFile, {force:true})
+    }
   }
   const cancelFile = path.join(folder, 'cancel-' + process.pid + '.flag')
   const stopFile = request.stopOnRejection === false ? undefined : path.join(home, 'pirten-handoff', 'stopped.json')
@@ -305,27 +352,34 @@ export async function transfer(home, request, launch = launchPending, prepare = 
     await rm(cancelFile, {force: true})
     request.signal?.addEventListener('abort', cancel, {once: true})
     if (recovery) await saveFocus(recovery.pid)
-    else if (existsSync(focusFile)) await clearFocus()
+    else if (!key && existsSync(focusFile)) await clearFocus()
     brief.gitBranch = await currentBranch(brief.cwd)
     async function saveBrief() {
       brief.sourceBytes = version.size
-      await writeFile(saved, JSON.stringify(brief, null, 2), { mode: 0o600 })
+      const tmp = saved + '.' + owner + '.tmp'
+      await writeFile(tmp, JSON.stringify(brief, null, 2), {mode: 0o600})
+      await rename(tmp, saved)
     }
-    await saveBrief()
+    if (!queued || !existsSync(saved)) await saveBrief()
     async function refresh() {
       if (request.active && !request.active()) return false
       const latest = await readHandoff(home, file, request)
       if (!latest || latest.version.size <= version.size || !isDeepStrictEqual(latest.turn, turn) ||
           latest.brief.stoppedAt !== brief.stoppedAt || await readFile(lock, 'utf8') !== owner) return false
+      if (latest.advanced) return false
       version = latest.version
       brief.lastCommand = latest.brief.lastCommand
-      await saveBrief()
+      if (!queued) await saveBrief()
       const info = await stat(file)
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
         (!request.active || request.active())
     }
+    async function allowed() {
+      if (stopFile && await isStopped(home, request.resumeAfterStop)) return false
+      return !request.signal?.aborted && (!request.active || request.active())
+    }
     async function current() {
-      if (request.signal?.aborted || (stopFile && await isStopped(home, request.resumeAfterStop))) return false
+      if (!await allowed() || result.advanced) return false
       const info = await stat(file)
       if (info.size > version.size) return refresh()
       return info.size === version.size && info.mtimeMs === version.mtimeMs &&
@@ -342,45 +396,62 @@ export async function transfer(home, request, launch = launchPending, prepare = 
         throw error
       }
     }
-    if (!await current()) {
+    if (!await (queued ? allowed() : current())) {
       await release()
       return 'continued'
     }
-    // Prepare the new thread before anything is sent. The handoff waits in its
-    // queue, so only /resume has to be typed. A failed check ends the attempt.
-    if (surface !== 'cli' || request.queue !== false) {
+    // Record the source turn before preparing a target. Recovery reuses
+    // the same turn folder, even after a delayed desktop open.
+    if (queued) {
+      if (key && !existsSync(pendingFile)) {
+        const {id, model, provider, startedAt, ended, limit, background} = request
+        const tmp = pendingFile + '.' + owner + '.tmp'
+        await writeFile(tmp, JSON.stringify({id, model, provider, startedAt, ended, limit, background,
+          turn: turn.turn_id}), {mode: 0o600})
+        await rename(tmp, pendingFile)
+      }
       try {
-        const codex = surface === 'desktop' ? findCodex() || await findDesktopCodex() : findCodex()
-        successor = await prepare(home, {turn, brief, surface, current, prompt: promptFor(brief.source, saved)}, codex)
+        const codex = findCodex() || await findDesktopCodex()
+        successor = await prepare(home, {turn, brief, surface, key, current: allowed, prompt: promptFor(brief.source, saved)}, codex)
       } catch (error) {
         console.warn('[pirten-handoff]', brief.source.slice(0, 8),
           /^[a-z-]+$/.test(error.message) ? error.message : 'app-server-failed')
+        const stopped = error.message === 'session-changed' || error.message === 'app-server-profile'
+        keepPending = !stopped && await allowed()
         await release()
-        if (error.message === 'session-changed' || error.message === 'app-server-profile') return error.message
-        return 'app-server-failed'
+        return stopped ? error.message : 'app-server-failed'
       }
     }
-    if (successor?.started) {
-      await release()
-      return 'already-continued'
-    }
+    if (successor?.started) return 'already-continued'
     const controls = {current, claim, surface, stopFile, cancelFile, resumeAfterStop: request.resumeAfterStop}
     let status
-    if (!await current()) status = 'session-changed'
-    else if (surface === 'desktop') status = await desktop(home, brief, successor.thread, controls)
-    else status = await launch(turn, brief, saved, {...controls, provider: request.provider,
-      askBranch: !successor && request.askBranch === true, successor: successor?.thread,
-      refresh, claimed: () => !existsSync(unsentMarker(saved)), focusPid: recovery?.pid, saveFocus, clearFocus})
-    if (existsSync(focusFile)) await clearFocus()
+    try {
+      if (!await current() || request.retry || successor?.confirming || (key && reclaim)) status = 'session-changed'
+      else if (surface === 'desktop') status = await desktop(home, brief, successor.thread, controls)
+      else status = await launch(turn, brief, saved, {...controls, provider: request.provider,
+        singleAttempt: Boolean(successor), askBranch: !successor && request.askBranch === true, successor: successor?.thread,
+        refresh, claimed: () => !existsSync(unsentMarker(saved)), focusPid: recovery?.pid, saveFocus, clearFocus})
+    } catch (error) {
+      if (!successor?.activate) throw error
+      status = 'resume-unconfirmed'
+    }
+    if (!key && existsSync(focusFile)) await clearFocus()
     if (successor && (status === 'resumed' || status === 'resume-unconfirmed')) {
-      const delivered = await confirmHandoff(home, successor.thread, brief.source, sleep, current)
-      if (delivered) return 'resumed'
+      if (await confirmHandoff(home, successor.thread, brief.source, pause, allowed)) return 'resumed'
       status = 'resume-unconfirmed'
     }
     const helperFailure = typeof status === 'string' && /^(?:terminal-io-|helper-)/.test(status)
     if (status === 'busy' || status === 'waiting-for-focus' || status === 'desktop-not-opened' ||
         helperFailure || [...switchFailures.values()].includes(status)) {
-      await withdraw()
+      if (successor?.activate && await allowed()) {
+        status = await resumeElsewhere(home, brief, successor, allowed, pause, request)
+        if (status === 'resumed') return status
+        keepPending = status === 'resume-unconfirmed'
+      }
+      if (!successor?.activate || !await allowed()) {
+        await withdraw()
+        keepPending = false
+      }
       await release()
     }
     return status ?? 'launched'
@@ -389,8 +460,36 @@ export async function transfer(home, request, launch = launchPending, prepare = 
     throw error
   } finally {
     request.signal?.removeEventListener('abort', cancel)
-    try { await withdrawing } finally { await rm(cancelFile, {force: true}) }
+    try { await withdrawing } finally {
+      await rm(cancelFile, {force: true})
+      if (key && !released && !keepPending) await rm(pendingFile, {force: true})
+    }
   }
+}
+
+// A host can exit after a link was sent, outside the short usage-log rescan
+// window. Only persisted, in-flight transfers are eligible for recovery.
+export async function recoverPending(home, providers, resumedAt = 0) {
+  const root = path.join(home, 'pirten-handoff')
+  if (!existsSync(root)) return []
+  const requests = []
+  for (const name of await readdir(root)) {
+    const match = /^([a-f0-9-]{36})\.([a-f0-9]{24})$/.exec(name)
+    if (!match || !threadId.test(match[1])) continue
+    const folder = path.join(root, name)
+    const file = path.join(folder, 'pending.json')
+    if (!existsSync(file)) continue
+    try {
+      const {id, provider, startedAt, ended, model, turn, limit, background} = JSON.parse(await readFile(file, 'utf8'))
+      if (id !== match[1] || !providers.has(provider) || !isModelRoute(model) || typeof turn !== 'string' ||
+          !Number.isFinite(startedAt) || !Number.isFinite(ended) || startedAt > ended || ended <= resumedAt ||
+          await turnKey(home, id, turn) !== match[2]) continue
+      requests.push({id, provider, startedAt, ended, model, turn, limit, background, retry: 1})
+    } catch {
+      // An incomplete record cannot identify a specific turn.
+    }
+  }
+  return requests
 }
 
 // Recover only an interrupted focus wait with its original

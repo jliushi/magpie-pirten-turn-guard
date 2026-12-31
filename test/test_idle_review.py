@@ -513,6 +513,18 @@ class IdleReview(unittest.TestCase):
             usage[-1]['agent'] = 'unknown-client'
             self.assertIsNone(analyze(thread, events, usage))
 
+    def test_background_successors_use_their_own_server_for_review(self):
+        target = analyze(ROOT, *history(ROOT))
+        for surface in ("shared", "desktop", "cli"):
+            with self.subTest(surface=surface), patch.object(review, "surface", return_value=surface), \
+                    patch.object(review.same_tab, "codex_owner", return_value=42), \
+                    patch.object(review.same_tab.kernel, "AttachConsole", return_value=False) as attach, \
+                    patch.object(review, "AppServer") as start, patch.object(review, "direct_review") as direct:
+                review.deliver(self.home, ["fake"], self.folder, target, "review", lambda: True, lambda: True)
+                start.assert_called_once_with(["fake"], True)
+                self.assertEqual(direct.call_args.args[1].thread, ROOT)
+                self.assertEqual(attach.called, surface == "cli")
+
     def test_locked_child_never_types_in_its_parent(self):
         target = analyze(CHILD, *history(CHILD))
         with patch.object(review.same_tab, "codex_owner", return_value=42), \

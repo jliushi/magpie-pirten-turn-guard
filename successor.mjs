@@ -1,25 +1,24 @@
-// Prepare the continuation thread through the local Codex app server. Nothing
-// here calls a model: the handoff waits in the new thread's queue until a Codex
-// window the user can see opens that thread.
+// Prepare and queue without starting a turn. A Codex client (including the
+// shared daemon) can consume the handoff when it opens that specific thread.
 import { execFile, spawn } from 'node:child_process'
 import { createReadStream, existsSync } from 'node:fs'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
-import { findRollout, handoffTag, surfaceFile, userText } from './handoff.mjs'
+import { findRollout, handoffFolder, handoffTag, surfaceFile, userText } from './handoff.mjs'
 
 const run = promisify(execFile)
-const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
+export const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
 const sandboxTypes = {'danger-full-access': 'dangerFullAccess', 'workspace-write': 'workspaceWrite', 'read-only': 'readOnly'}
 const permissionProfiles = {'danger-full-access': ':danger-full-access', 'workspace-write': ':workspace', 'read-only': ':read-only'}
 export const marker = '本会话由 Pirten百轮守护 自动建立，用于接续上一个会话。'
 
-export function appServer(codex, env, timeout = 60_000) {
-  const child = spawn(codex[0], [...codex.slice(1), 'app-server', '--stdio'],
+export function appServer(codex, env, timeout = 60_000, shared = false) {
+  const child = spawn(codex[0], [...codex.slice(1), 'app-server', shared ? 'proxy' : '--stdio'],
     {env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
   const waiting = new Map()
-  let sequence = 0, failed
+  let sequence = 0, failed, observeTurn
   const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve) })
   function fail(error) {
     failed ??= error
@@ -33,8 +32,9 @@ export function appServer(codex, env, timeout = 60_000) {
   createInterface({input: child.stdout}).on('line', line => {
     let message
     try { message = JSON.parse(line) } catch { return }
-    // Setup calls never need an approval. Refuse anything the server asks.
+    // A background handoff cannot answer interactive requests for the user.
     if (message.method) {
+      observeTurn?.(message.method, message.params)
       if (message.id !== undefined) send({id: message.id, error: {code: -32601, message: 'unsupported'}})
       return
     }
@@ -45,6 +45,23 @@ export function appServer(codex, env, timeout = 60_000) {
     else call.resolve(message.result)
   })
   return {
+    // A standalone server owns the task. Install this listener before resume
+    // so a fast start or finish cannot race its RPC reply.
+    holdForTurn(thread) {
+      this.finished = new Promise(resolve => {
+        const idle = setTimeout(resolve, timeout + 20_000)
+        function done() {
+          clearTimeout(idle)
+          resolve()
+        }
+        exited.then(done)
+        observeTurn = (method, params) => {
+          if (params?.threadId !== thread) return
+          if (method === 'turn/started') clearTimeout(idle)
+          if (method === 'turn/completed') done()
+        }
+      })
+    },
     notify: (method, params) => send({method, params}),
     call(method, params) {
       if (failed) return Promise.reject(failed)
@@ -69,8 +86,8 @@ export function appServer(codex, env, timeout = 60_000) {
   }
 }
 
-async function withServer(codex, env, work) {
-  const server = appServer(codex, env)
+async function withServer(codex, env, work, shared = false) {
+  const server = appServer(codex, env, shared ? 10_000 : 60_000, shared)
   try {
     // The name stays our own: it is recorded as the thread's originator.
     await server.call('initialize', {clientInfo: {name: 'pirten_guard', title: 'Pirten百轮守护', version: '1'},
@@ -78,7 +95,8 @@ async function withServer(codex, env, work) {
     server.notify('initialized', {})
     return await work(server)
   } finally {
-    await server.close()
+    if (server.finished) void server.finished.then(() => server.close())
+    else await server.close()
   }
 }
 
@@ -211,23 +229,26 @@ export async function prepareSuccessor(codex, home, {turn, cwd}, open = withServ
   return thread
 }
 
-// List/delete works on an unloaded thread. Resuming a queued thread to inspect
-// it would itself trigger delivery. Never remove a user's own queued messages.
+// A read-only queue lookup must never resume the thread: loading it can
+// deliver the queued message. Identify only this plugin's own handoff.
+async function queueState(server, thread, source) {
+  const matches = []
+  let cursor, foreign = false
+  do {
+    const page = await server.call('thread/queue/list', {threadId: thread, cursor})
+    for (const entry of page.data) {
+      if (entry.clientUserMessageId === 'pirten-' + source && entry.input?.[0]?.text?.match(handoffTag)?.[1] === source) {
+        matches.push(entry.id)
+      } else foreign = true
+    }
+    cursor = page.nextCursor
+  } while (cursor)
+  return {matches, foreign}
+}
+
 export async function withdrawHandoff(codex, home, thread, source, open = withServer) {
-  const clientId = 'pirten-' + source
   return open(codex, environment(home), async server => {
-    let cursor
-    const matches = []
-    let foreign = false
-    do {
-      const page = await server.call('thread/queue/list', {threadId: thread, cursor})
-      for (const entry of page.data) {
-        if (entry.clientUserMessageId === clientId && entry.input?.[0]?.text?.match(handoffTag)?.[1] === source) {
-          matches.push(entry.id)
-        } else foreign = true
-      }
-      cursor = page.nextCursor
-    } while (cursor)
+    const {matches, foreign} = await queueState(server, thread, source)
     for (const queuedSubmissionId of matches) {
       await server.call('thread/queue/delete', {threadId: thread, queuedSubmissionId})
     }
@@ -256,9 +277,10 @@ export async function handoffStarted(home, thread, source) {
 
 // Keep the thread identity before adding input, so a cancelled or interrupted
 // preparation can always be reconciled without creating a second task.
-export async function successorFor(home, {turn, brief, prompt, surface, current}, codex, open = withServer) {
+export async function successorFor(home, {turn, brief, prompt, surface, current, key}, codex, open = withServer) {
   const source = brief.source
-  const saved = path.join(home, 'pirten-handoff', source, 'successor.json')
+  const saved = path.join(handoffFolder(home, source, key), 'successor.json')
+  const env = environment(home)
   let prior
   try {
     prior = JSON.parse(await readFile(saved, 'utf8'))
@@ -266,43 +288,97 @@ export async function successorFor(home, {turn, brief, prompt, surface, current}
     if (error.code !== 'ENOENT') throw error
   }
   if (!codex) throw new Error('app-server-missing')
-  let thread
-  if (prior && threadId.test(prior.thread)) {
-    if (await handoffStarted(home, prior.thread, source)) return {thread: prior.thread, started: true}
-    const empty = await withdrawHandoff(codex, home, prior.thread, source, open)
-    if (prior.turn === turn.turn_id) {
-      if (!empty) throw new Error('session-changed')
-      thread = prior.thread
-      await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd), open)
-    }
-  }
-  if (!thread) {
-    thread = await prepareSuccessor(codex, home, {turn, cwd: brief.cwd}, open)
-    await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
-    await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source}), {mode: 0o600})
-    await writeFile(saved, JSON.stringify({thread, turn: turn.turn_id}), {mode: 0o600})
-  }
-  const cancel = async () => {
-    if (await handoffStarted(home, thread, source)) return
+  let thread = prior?.thread
+  const inspect = () => open(codex, env, server => queueState(server, thread, source))
+  const started = () => handoffStarted(home, thread, source)
+  const allowed = async () => !current || await current()
+  async function cancel() {
+    if (await started()) return
     try {
       await withdrawHandoff(codex, home, thread, source, open)
     } catch {
-      // Listing again after a lost response is safe even if deletion succeeded.
       await withdrawHandoff(codex, home, thread, source, open)
     }
+    await remember(true, true)
   }
+  // Both servers open the same queue by thread id, without sending text.
+  async function activate(shared = true) {
+    if (await started()) return true
+    const {start} = threadOptions(turn, brief.cwd)
+    const resumeSettings = {cwd: start.cwd, model: start.model, modelProvider: start.modelProvider,
+      approvalPolicy: start.approvalPolicy, approvalsReviewer: start.approvalsReviewer,
+      serviceTier: start.serviceTier, config: start.config, runtimeWorkspaceRoots: start.runtimeWorkspaceRoots,
+      ...(start.permissions ? {permissions: start.permissions} : {sandbox: start.sandbox})}
+    return open(codex, env, async server => {
+      const {matches, foreign} = await queueState(server, thread, source)
+      if (foreign || matches.length !== 1 || !await allowed()) return false
+      if (!shared) server.holdForTurn(thread)
+      const reply = await server.call('thread/resume', {...resumeSettings, threadId: thread, excludeTurns: true})
+      return reply?.thread?.id === thread
+    }, shared)
+  }
+  const prepared = () => ({thread, started: false, cancel, activate})
+  if (prior) {
+    if (!threadId.test(thread) || prior.turn !== turn.turn_id || prior.cancelled) throw new Error('session-changed')
+    if (await started()) return {thread, started: true}
+    const {matches, foreign} = await inspect()
+    if (foreign || matches.length > 1) {
+      await cancel()
+      throw new Error('session-changed')
+    }
+    if (matches.length) return prepared()
+    if (await started()) return {thread, started: true}
+    // The handoff may be between dequeue and its rollout write. An empty
+    // queue alone is insufficient evidence to submit a second message.
+    // Older records predate the submitted field. Retry an add only if the
+    // record explicitly rules out a previous submission.
+    if (prior.submitted !== false) return {...prepared(), confirming: true}
+    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd), open)
+  } else {
+    thread = await prepareSuccessor(codex, home, {turn, cwd: brief.cwd}, open)
+    await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
+    await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key}), {mode: 0o600})
+  }
+  async function remember(submitted, cancelled = false) {
+    const tmp = saved + '.' + process.pid + '.tmp'
+    await writeFile(tmp, JSON.stringify({thread, turn: turn.turn_id, submitted, cancelled}), {mode: 0o600})
+    await rename(tmp, saved)
+  }
+  await remember(false)
+  let attempted = false
   try {
-    await open(codex, environment(home), async server => {
-      const pending = await server.call('thread/queue/list', {threadId: thread})
-      if (pending.data.length || (current && !await current())) throw new Error('session-changed')
+    await open(codex, env, async server => {
+      const {matches, foreign} = await queueState(server, thread, source)
+      if (foreign || matches.length) throw new Error('queue-conflict')
+      await remember(true)
+      if (!await allowed()) {
+        await remember(false)
+        throw new Error('session-changed')
+      }
+      attempted = true
       await server.call('thread/queue/add', {threadId: thread, clientUserMessageId: 'pirten-' + source,
         input: [{type: 'text', text: prompt, text_elements: []}]})
     })
   } catch (error) {
-    await cancel()
-    throw error
+    if (!attempted) throw error
+    if (!await allowed()) {
+      await cancel()
+      throw new Error('session-changed')
+    }
+    if (await started()) return {thread, started: true}
+    const {matches, foreign} = await inspect()
+    if (foreign || matches.length > 1) {
+      await cancel()
+      throw new Error('session-changed')
+    }
+    if (!matches.length) {
+      if (error.message !== 'app-server-refused') return {...prepared(), confirming: true}
+      await remember(false)
+      throw error
+    }
+    // Lost acknowledgement: only this same thread can be opened again.
   }
-  return {thread, started: false, cancel}
+  return prepared()
 }
 
 // The desktop app registers codex://. Only a checked thread id reaches the URL,
