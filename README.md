@@ -131,7 +131,7 @@ magpie plugin add github:jliushi/magpie-pirten-turn-guard
 
 ### 在 Orca 里继续 Codex 聊天
 
-在仓库源码根目录运行 `node prepare-orca.mjs`，可生成单独安装的 `../outputs/Pirten-Orca` 目录。Orca 侧栏首次只监控，可打开自动接续或手动补接。独立插件直接核对本机聊天和 Codex 记录，与 Magpie 插件共用派发锁。[Orca 侧栏安装说明](https://github.com/jliushi/magpie-pirten-turn-guard/blob/main/orca-plugin/README.md)
+在仓库源码根目录运行 `node prepare-orca.mjs`，可生成单独安装的 `../outputs/Pirten-Orca` 目录。Orca 侧栏首次只监控，可打开自动接续或手动补接。独立插件直接核对本机聊天和 Codex 记录，与 Magpie 插件共用派发锁。[Orca 侧栏安装说明](https://github.com/jliushi/magpie-pirten-turn-guard/blob/master/orca-plugin/README.md)
 
 在 Magpie 里选择实际使用的供应商，打开「接续本机 Orca 的 Codex 聊天」，在「接续范围」保留「Orca 聊天」。全新安装默认关闭。支持本机 Orca 1.4.329 的 Codex 聊天标签。保持原聊天打开，命中所选的上游 400 且同一轮失败后，会在原工作区新建一个聊天。手动接续按钮也能补接符合这些条件的失败轮次。正常接续会消耗该模型的额度。
 
