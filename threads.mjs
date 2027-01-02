@@ -7,7 +7,7 @@ const supported = "(model_provider='magpie' OR (model_provider='openai' AND " +
 
 // Magpie runs hooks in Bun. Keep the database read-only and close the
 // connection between passes so Codex can checkpoint or replace it.
-export async function indexedThreads(home, since, childrenOnly = false) {
+export async function indexedThreads(home, since, childrenOnly = false, archive) {
   const file = path.join(home, 'state_5.sqlite')
   if (!existsSync(file)) return []
   const {Database} = await import('bun:sqlite')
@@ -19,9 +19,22 @@ export async function indexedThreads(home, since, childrenOnly = false) {
     // This per-connection read window avoids copying the same index pages on
     // every pass. SQLite falls back to ordinary reads outside the window.
     db.exec('PRAGMA mmap_size=67108864')
-    return db.query("SELECT id, rollout_path, archived, updated_at_ms, source, thread_source, originator FROM threads " +
-      "WHERE " + supported + " AND (thread_source='subagent' OR source LIKE '%\"thread_spawn\"%' OR " +
+    let liveOnly = false
+    if (archive) {
+      // Compare all archived IDs and update times using the covering index.
+      // Read the inventory and the live rows from the same SQLite snapshot.
+      db.exec('BEGIN')
+      archive.seen = db.query("SELECT group_concat(id || ':' || ifnull(updated_at_ms,'')) AS version " +
+        'FROM threads WHERE archived=1').get().version
+      liveOnly = archive.seen === archive.complete
+      if (!liveOnly) archive.complete = undefined
+    }
+    const rows = db.query("SELECT id, rollout_path, archived, updated_at_ms, source, thread_source, originator FROM threads " +
+      "WHERE " + (liveOnly ? 'archived=0 AND ' : '') + supported +
+      " AND (thread_source='subagent' OR source LIKE '%\"thread_spawn\"%' OR " +
       "(archived=0 AND updated_at_ms>=? AND source IN ('cli','vscode'))) ORDER BY updated_at_ms").all(since)
+    if (archive) db.exec('COMMIT')
+    return rows
   } finally {
     db.close()
   }

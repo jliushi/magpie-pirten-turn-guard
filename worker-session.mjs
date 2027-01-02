@@ -151,12 +151,12 @@ async function workerUsage(file, job, previous) {
       {from:job.cursor, maxBytes:Infinity})
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
-    return {index:new Map()}
+    reset()
   }
-  // The original job cursor survives a restart. Consult earlier logs only
-  // when rotation actually separates this worker from its first replies.
-  const start = job.cursor?.ino == null ? previous?.cursor : job.cursor
-  if (previous?.archive || (start && (start.ino !== log.cursor.ino || start.size > log.cursor.size))) {
+  // The durable cursor has no inode when the worker started in the gap
+  // between rotating the old log and opening the next one.
+  const start = job.cursor ?? previous?.cursor
+  if (previous?.archive || (start && (!log.cursor || start.ino !== log.cursor.ino || start.size > log.cursor.size))) {
     log.archive = await archivedUsage(file, job, previous?.archive)
   }
   return log
@@ -266,6 +266,7 @@ export async function measure(home, usage, job, cache) {
         preamble ??= event
       }
       if (!own) continue
+      if (event.type === 'event_msg' && item.type === 'turn_aborted') terminalTurn = item.turn_id
       if (event.type === 'event_msg' && item.type === 'task_complete') {
         terminalTurn = item.turn_id
         finished = item.turn_id === job.turn && !item.error ? Date.parse(event.timestamp) : undefined
@@ -298,7 +299,7 @@ export async function measure(home, usage, job, cache) {
     if (log.cursor) versions.set(usage, log.cursor)
     // Completion is a hint to check the local Codex server even if the
     // gateway failed before issuing a response ID. It never grants a retry.
-    if (!['completed','error'].includes(observation.state)) terminalTurn = undefined
+    if (!['completed','error','aborted'].includes(observation.state)) terminalTurn = undefined
     Object.assign(cache, {key, log, history, versions, terminalTurn, result:undefined})
     if (history.file && log.cursor && !log.archive && !failed && last?.status === 200) cache.result = structuredClone(result)
   }

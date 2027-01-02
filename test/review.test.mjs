@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process'
 import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { gzipSync } from 'node:zlib'
 import { assignReview, deliver, directReview, finishReviews, indexResponse, responseIndex, reviewScanner, summarize } from '../review.mjs'
 import { scanLog, usageArchives } from '../logs.mjs'
 
@@ -89,6 +90,56 @@ test('live review index matches full replay across appends, conflicts, partial w
   assert.deepEqual([...(await responseIndex(file, cache)).keys()], ['reply-8'])
 })
 
+test('a truncated archive cannot contribute partial replies or a session limit to idle review', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'review-truncated-'))
+  t.after(() => rm(dir, {recursive:true, force:true}))
+  const file = path.join(dir,'usage.jsonl'), archive = path.join(dir,'usage-archive')
+  await mkdir(archive)
+  await writeFile(file,lines([usage(1)]))
+  const refusal = {...usage(3),status:400,upstream_status:400,err:'本会话累计调用已达 140 次上限'}
+  const bytes = gzipSync(lines([usage(2),refusal,{note:'z'.repeat(65536)}]))
+  const name = path.join(archive,'usage-1.jsonl.gz')
+  await writeFile(name,bytes.subarray(0,-4))
+  const cache = {}
+  assert.deepEqual([...(await responseIndex(file,cache)).keys()],['reply-1'])
+  assert.equal(cache.exhausted.size,0)
+  await writeFile(name,bytes)
+  assert.deepEqual([...(await responseIndex(file,cache)).keys()].sort(),['reply-1','reply-2'])
+  assert.equal(cache.exhausted.size,1)
+})
+
+test('the archive inventory is reusable only after missing files return and tracking is saved', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'review-archive-'))
+  t.after(() => rm(home, {recursive:true, force:true}))
+  const folder = path.join(home,'archived_sessions')
+  await mkdir(folder)
+  const file = path.join(folder,'rollout-test-'+id+'.jsonl'), log = path.join(home,'usage.jsonl')
+  const tracking = path.join(home,'pirten-handoff','subagents.json')
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  await writeFile(log,lines([usage(1),usage(2)]))
+  let updated = time, visits = 0
+  const lookup = async (_home,_since,_children,archive) => {
+    archive.seen = id + ':' + updated
+    if (archive.seen === archive.complete) return []
+    visits++
+    return [{id,rollout_path:file,archived:1,updated_at_ms:updated,thread_source:'subagent',source:JSON.stringify(source)}]
+  }
+  const scan = reviewScanner(home,log,{lookup,send:async () => assert.fail('archived child')})
+  async function check(active = true) {
+    await scan({reviewSince:1,providers:['pirten']},[['offline']],()=>active)
+    return JSON.parse(await readFile(tracking,'utf8')).threads[id]
+  }
+  assert.equal((await check()).review,'missing')
+  await writeFile(file,lines(events))
+  assert.equal((await check(false)).review,'missing')
+  assert.equal((await check()).review,'archived')
+  assert.equal((await check()).byProvider.pirten.replies,2)
+  assert.equal(visits,3)
+  updated++
+  assert.equal((await check()).updatedAt,updated)
+  assert.equal(visits,4)
+})
+
 test('a failed child waits for late usage, then skips unchanged history until the next turn', async t => {
   const home = await mkdtemp(path.join(os.tmpdir(), 'review-failed-'))
   t.after(() => rm(home, {recursive:true, force:true}))
@@ -125,6 +176,51 @@ test('a failed child waits for late usage, then skips unchanged history until th
   const next = await check()
   assert.equal(next.review,'due')
   assert.equal(next.byProvider.pirten.replies,3)
+})
+
+test('a root waiting for its last response can defer earlier arrivals until that response is available', async () => {
+  const main = [event('session_meta',{id:root,source:'cli',originator:'codex-tui',model_provider:'magpie'}),
+    ...events.slice(1,4), ...[1,2,3].map(i => event('token_usage_record',{...token(i).payload,thread_id:root})),
+    events.at(-1)]
+  const map = new Map(), dependencies = {}
+  indexResponse(map,{...usage(1),kind:undefined})
+  assert.equal(await summarize(main,root,map,{},undefined,dependencies),undefined)
+  assert.deepEqual(dependencies,{finalResponse:'reply-3'})
+  indexResponse(map,{...usage(2),kind:undefined})
+  assert.equal(await summarize(main,root,map),undefined)
+  indexResponse(map,{...usage(3),kind:undefined})
+  const target = await summarize(main,root,map)
+  assert.equal(target.replies,3)
+  assert.equal(target.turn,turn)
+  const child = {}
+  await summarize(events,id,new Map(),{},undefined,child)
+  assert.deepEqual([...child.replies.keys()],['reply-1','reply-2'])
+})
+
+test('a late root response must match the actual selected provider before idle review', async t => {
+  const home = await repo(t), folder = path.join(home,'sessions')
+  await mkdir(folder)
+  const file = path.join(folder,'rollout-test-'+root+'.jsonl'), log = path.join(home,'usage.jsonl')
+  const main = [event('session_meta',{id:root,source:'cli',originator:'codex-tui',model_provider:'magpie'}),
+    ...events.slice(1,4),event('token_usage_record',{...token(1).payload,thread_id:root}),events.at(-1)]
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  await writeFile(log,'')
+  await writeFile(file,lines(main))
+  await utimes(file,new Date(time),new Date(time))
+  const lookup = async () => [{id:root,rollout_path:file,updated_at_ms:time,thread_source:'user'}]
+  const sent = []
+  const scan = reviewScanner(home,log,{lookup,send:async (_home,_commands,target) => {
+    sent.push(target.provider)
+    return 'submitted'
+  }})
+  const check = () => scan({reviewSince:1,reviewRepo:home,providers:['pirten']},[['offline']],()=>true)
+  await check()
+  await appendFile(log,lines([{...usage(1),kind:undefined,provider:'myag'}]))
+  await check()
+  assert.deepEqual(sent,[])
+  await writeFile(log,lines([{...usage(1),kind:undefined}]))
+  await check()
+  assert.deepEqual(sent,['pirten'])
 })
 
 test('Windows review counts a desktop openai child only with matched Magpie responses', async () => {

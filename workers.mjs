@@ -287,7 +287,7 @@ export class Workers {
     return info
   }
 
-  async finish(job, turn, recovered = false) {
+  async finish(job, turn, {allowContinuation = true} = {}) {
     for (const item of turn.items || []) collect(job, item)
     const stopping = job.state === 'cancelling'
     job.state = turn.status === 'completed' ? 'completed' :
@@ -311,7 +311,7 @@ export class Workers {
       }
     }
     if (job.state === 'completed') remember(job, job.reviewTask ? 'review' : 'result', answer, job.turn)
-    if (!recovered && !stopping && job.state === 'failed' && !job.previous && !job.pending) {
+    if (allowContinuation && !stopping && job.state === 'failed' && !job.previous && !job.pending) {
       if (!info?.limit) {
         await sleep(600)
         info = await this.count(job)
@@ -425,8 +425,9 @@ export class Workers {
     if (server && threadId) await server.call('thread/unsubscribe', {threadId}).catch(() => {})
   }
 
-  // Restore only plugin-owned threads. Resuming never submits another turn.
-  async attach(job, cancelling = false) {
+  // Only a previously acknowledged running turn can continue after host reload.
+  // Reconciling a missing receipt or attaching for a user action cannot retry it.
+  async attach(job, {cancelling = false, recovering = false} = {}) {
     const bound = this.bound.get(job.thread)?.id === job.id
     if (!cancelling || !bound) await this.allowed(job)
     const pool = await this.sessions()
@@ -451,7 +452,10 @@ export class Workers {
         return pool
       }
       if (['completed','failed','interrupted'].includes(last.status)) {
-        if (received || active(job.state) || job.state === 'interrupted') await this.finish(job, last, true)
+        if (received || active(job.state) || job.state === 'interrupted') {
+          const allowContinuation = recovering && job.state === 'running' && !received
+          await this.finish(job, last, {allowContinuation})
+        }
         return pool
       }
     }
@@ -467,10 +471,10 @@ export class Workers {
     refuse(job.issue)
   }
 
-  async statusLocked(job) {
+  async statusLocked(job, {recovering = false} = {}) {
     if (job.state === 'review-wait') return view(job)
     if (job.thread && (active(job.state) || job.pending) && (!this.bound.has(job.thread) || job.pending)) {
-      try { await this.attach(job) } catch {
+      try { await this.attach(job, {recovering}) } catch {
         return {...view(job), state:'interrupted', issue:'暂时无法核实任务状态，未重发'}
       }
     }
@@ -524,13 +528,15 @@ export class Workers {
       }
       if (action === 'cancel' && !active(job.state) && !job.pending) return view(job)
       if (!job.thread) refuse('没有已创建的工作会话')
-      const pool = await this.attach(job, action === 'cancel')
+      const pool = await this.attach(job, {cancelling:action === 'cancel'})
       if (action === 'cancel') {
         if (!active(job.state) || job.state === 'cancelling') return view(job)
         if (!job.turn) refuse('无法确认活动轮次')
         await pool.server.call('turn/interrupt', {threadId:job.thread, turnId:job.turn})
         job.state = 'cancelling'
-        return this.save(job)
+        const saved = await this.save(job)
+        this.bound.get(job.thread)?.recheck()
+        return saved
       }
       if (action !== 'send' || job.pending || job.state === 'cancelling') refuse('当前状态无法追加指令')
       const text = message(args.text)
@@ -667,7 +673,7 @@ export class Workers {
           return
         }
         if (active(job.state)) {
-          const current = await this.statusLocked(job)
+          const current = await this.statusLocked(job, {recovering:true})
           if (current.state !== 'interrupted') return
           this.change(current)
         } else if (Date.now() - job.at > day) await rm(this.file(id), {force:true})

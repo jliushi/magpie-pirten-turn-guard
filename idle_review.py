@@ -523,21 +523,31 @@ def usage_boundary(stream, offset):
     return hashlib.sha256(tail).digest()
 
 
+def merge_usage(index, updates):
+    for rid, row in updates.items():
+        index[rid] = row if index.get(rid, row) == row else None
+
+
 def child_usage(folder, cache, stamp):
     if stamp == cache.get("usageStamp"):
         return cache["index"]
     current_stamp, archives = stamp
     if archives != cache.get("archives"):
-        def retired():
-            for file, _ in archives:
-                try:
-                    yield from gateway_rows(file)
-                except (OSError, EOFError, zlib.error):
-                    # Missing responses stay unverified. Other archives and
-                    # the live file remain useful for independent children.
-                    continue
-        cache["past_exhausted"] = set()
-        cache["past"] = usage_index(retired(), exhausted=cache["past_exhausted"])
+        past, past_exhausted = {}, set()
+        for file, _ in archives:
+            # A gzip checksum failure invalidates even the rows already read.
+            limits = set()
+            try:
+                part = usage_index(gateway_rows(file), exhausted=limits)
+            except (OSError, EOFError, zlib.error):
+                continue
+            if past:
+                merge_usage(past, part)
+            else:
+                past = part
+            past_exhausted.update(limits)
+        cache["past_exhausted"] = past_exhausted
+        cache["past"] = past
         cache["archives"] = archives
     file = folder / "usage.jsonl"
     prior, prior_archives = cache.get("usageStamp", (None, None))
@@ -563,8 +573,7 @@ def child_usage(folder, cache, stamp):
         reader.close()
     current = cache["index"] if append else cache["past"].copy()
     exhausted = cache["exhausted"] if append else cache["past_exhausted"].copy()
-    for rid, row in added.items():
-        current[rid] = row if current.get(rid, row) == row else None
+    merge_usage(current, added)
     exhausted.update(limits)
     cache.update(usageStamp=stamp, index=current, exhausted=exhausted, boundary=boundary, offset=offset)
     return current

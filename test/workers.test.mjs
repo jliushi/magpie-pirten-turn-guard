@@ -289,7 +289,11 @@ test('a verified local completion wakes a waiting tool even without a gateway ca
   assert.equal(calls('thread/queue/add').length,0)
 })
 
-test('a failed turn with no gateway receipt reaches the waiting caller without a replay', async t => {
+for (const [status, expected, end] of [
+  ['failed','failed',{type:'task_complete',error:{message:'HTTP 502'}}],
+  ['interrupted','cancelled',{type:'turn_aborted',reason:'interrupted'}]
+])
+test(status + ' turn with no gateway receipt reaches the waiting caller without a replay', async t => {
   const {home,workers,task,threads,calls} = await setup(t)
   workers.metrics = measure
   const job = await workers.spawn(task())
@@ -302,22 +306,44 @@ test('a failed turn with no gateway receipt reaches the waiting caller without a
     {type:'session_meta',payload:{id:job.thread,session_id:job.thread,thread_source:'pirten_worker',
       originator:'pirten_guard',model_provider:'magpie'}},
     {type:'event_msg',payload:{type:'task_started',turn_id:turn.id}},
-    {type:'event_msg',payload:{type:'task_complete',turn_id:turn.id,error:{message:'HTTP 502'}}}
+    {type:'event_msg',payload:{...end,turn_id:turn.id}}
   ]
   await writeFile(file,lines(records))
-  turn.status = 'failed'
+  turn.status = status
   thread.status.type = 'idle'
   const result = await workers.wait([job.id],2500)
   assert.equal(result.timedOut,false)
-  assert.equal(result.jobs[0].state,'failed')
+  assert.equal(result.jobs[0].state,expected)
   assert.equal(calls('thread/read').length,1)
   assert.equal(calls('turn/start').length,1)
   assert.equal(calls('thread/queue/add').length,0)
 })
 
-test('a missing notification recovers the recorded 140-call refusal exactly once on a fresh thread', async t => {
-  const {home,usage,workers,task,threads,calls,finish} = await setup(t)
-  workers.metrics = measure
+test('cancelling a worker rechecks the interrupted turn when the completion event was lost', async t => {
+  const {workers,task,threads,server,calls} = await setup(t)
+  const job = await workers.spawn(task())
+  const {thread} = threads.get(job.thread)
+  const call = server.call.bind(server)
+  server.call = async (method,args) => {
+    if (method !== 'turn/interrupt') return call(method,args)
+    assert.equal(args.turnId,job.turn)
+    thread.turns.at(-1).status = 'interrupted'
+    thread.status.type = 'idle'
+    return {}
+  }
+  await workers.act(job.id,'cancel')
+  const result = await workers.wait([job.id],1500)
+  assert.equal(result.timedOut,false)
+  assert.equal(result.jobs[0].state,'cancelled')
+  assert.equal(calls('turn/start').length,1)
+  assert.equal(calls('thread/read').length,1)
+})
+
+for (const reload of [false,true])
+test('a missing notification recovers the recorded 140-call refusal exactly once ' +
+    (reload ? 'after a host reload' : 'on a fresh thread'), async t => {
+  const {home,usage,workers,task,threads,calls,finish,options,server} = await setup(t)
+  workers.metrics = options.metrics = measure
   const job = await workers.spawn(task())
   const {thread} = threads.get(job.thread)
   const turn = thread.turns.at(-1)
@@ -349,10 +375,17 @@ test('a missing notification recovers the recorded 140-call refusal exactly once
   await writeFile(usage,lines(log))
   turn.status = 'failed'
   thread.status.type = 'idle'
-  const waiting = workers.wait([job.id],3000,undefined,{mode:'update',revisions:[job.revision]})
-  const update = await waiting
+  const current = reload ? new Workers(options) : workers
+  if (reload) {
+    await workers.close()
+    server.exited = new Promise(resolve => { server.close = resolve })
+    t.after(() => current.close())
+    await current.recover()
+  }
+  const update = await current.wait([job.id],3000,undefined,{mode:'update',revisions:[job.revision]})
   assert.equal(update.timedOut,false)
-  const next = await workers.act(job.id,'status')
+  const next = await current.act(job.id,'status')
+  assert.equal(next.state,'running')
   assert.equal(next.previous.thread,job.thread)
   assert.equal(next.previous.counts.met,true)
   assert.equal(next.thread,threads.get(next.thread).thread.sessionId)
@@ -361,9 +394,36 @@ test('a missing notification recovers the recorded 140-call refusal exactly once
   assert.equal(calls('thread/queue/add').length,0)
   finish(job.thread,'failed')
   finish(next.thread,'completed',[answer('订单已核实')])
-  const result = await workers.wait([job.id],1000)
+  const result = await current.wait([job.id],1000)
   assert.equal(result.jobs[0].result,'订单已核实')
   assert.equal(calls('turn/start').length,2)
+})
+
+test('a reload never restarts a cancelled, unacknowledged or already continued task', async t => {
+  const {workers,task,options,server,calls,threads} = await setup(t)
+  const ids = []
+  for (const state of ['cancelling','pending','continued']) {
+    const {id,thread} = await workers.spawn(task())
+    const job = await workers.read(id)
+    const current = threads.get(thread).thread
+    const turn = current.turns.at(-1)
+    if (state === 'cancelling') job.state = 'cancelling'
+    if (state === 'pending') job.pending = turn.items[0].clientId
+    if (state === 'continued') job.previous = {thread:uuid(100)}
+    turn.status = 'failed'
+    current.status.type = 'idle'
+    await workers.save(job)
+    ids.push(id)
+  }
+  await workers.close()
+  server.exited = new Promise(resolve => { server.close = resolve })
+  options.metrics = async () => ({counts:{replies:20},limit:true,trigger:'turn'})
+  const current = new Workers(options)
+  t.after(() => current.close())
+  await current.recover()
+  for (const id of ids) assert.equal((await current.act(id,'status')).state,'failed')
+  assert.equal(calls('turn/start').length,ids.length)
+  assert.equal(calls('thread/queue/add').length,0)
 })
 
 test('joint dispatch validates before writes and preserves successful siblings on a rejected assignment', async t => {
@@ -837,11 +897,17 @@ test('an independent worker keeps its 15 verified replies across live log rotati
   assert.equal((await measure(home,usage,job,cache)).counts.replies,14)
   const old = path.join(archived,'usage-000001.jsonl')
   await rename(usage,old)
+  const duringRotation = await measure(home,usage,job,cache)
+  assert.equal(duringRotation.counts.replies,14)
+  assert.equal(duringRotation.counts.confirmed,false)
+  assert.equal(duringRotation.limit,false)
   await writeFile(usage,lines(rows.slice(14)))
   const rotated = await measure(home,usage,job,cache)
   assert.equal(rotated.counts.met,true)
   assert.equal(rotated.review.replies,15)
   assert.deepEqual(await measure(home,usage,job),rotated)
+  // A worker can start between rotating the previous file and creating the next one.
+  assert.deepEqual(await measure(home,usage,{...job,cursor:{size:0}}),rotated)
   const compressed = gzipSync(await readFile(old))
   await rm(old)
   const short = await measure(home,usage,job,cache)

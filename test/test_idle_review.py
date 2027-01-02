@@ -123,6 +123,15 @@ class UsageReplay(unittest.TestCase):
         file.unlink()
         self.assertEqual(check(), review.usage_index(rows[:1]))
         self.assertIsNone(reader.stream)
+        # A gzip reader can return both records before discovering a missing trailer.
+        compressed = gzip.compress(lines([rows[1], limit]).encode())
+        rotated = archive / 'usage-2.jsonl.gz'
+        rotated.write_bytes(compressed[:-4])
+        self.assertEqual(check(), review.usage_index(rows[:1]))
+        self.assertFalse(self.cache['exhausted'])
+        rotated.write_bytes(compressed)
+        self.assertEqual(check(), review.usage_index(rows[:2]))
+        self.assertEqual(self.cache['exhausted'], {(ROOT, 'pirten')})
 
 
 class IdleReview(unittest.TestCase):

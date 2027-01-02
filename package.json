@@ -73,8 +73,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 单会话上限 100 轮 / 100 次调用 / 250K 单次输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT session limits are 100 replies / 100 calls / 250K input tokens per request."
+      "zh": "GPT 用量按 100 轮 / 100 次调用 / 250K 单次输入估算。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. The usage panel estimates GPT limits at 100 replies / 100 calls / 250K input tokens per request."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",

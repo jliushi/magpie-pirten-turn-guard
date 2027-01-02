@@ -87,10 +87,21 @@ export async function responseIndex(file, cache) {
     return null
   }), ...archives.map(stamp)])
   if (!equal(cache.archives, {archives, versions})) {
-    const past = new Map(), exhausted = new Set()
+    let past = new Map()
+    const exhausted = new Set()
     for (const name of archives) {
-      try { await scanLog(name, row => indexResponse(past, row, exhausted)) }
-      catch { report('worker', 'unreadable-archive') }
+      // Gunzip can yield complete rows before it discovers a bad trailer.
+      const part = new Map(), limits = new Set()
+      try { await scanLog(name, row => indexResponse(part, row, limits)) }
+      catch {
+        report('worker', 'unreadable-archive')
+        continue
+      }
+      if (!past.size) past = part
+      else {
+        for (const [id, entry] of part) mergeResponse(past, id, entry)
+      }
+      for (const key of limits) exhausted.add(key)
     }
     cache.past = past
     cache.pastExhausted = exhausted
@@ -170,7 +181,7 @@ export function userInput(content) {
 // that share a gateway session. Never retain prompts or tool output.
 export async function summarize(records, id, index, observation = {}, home, dependencies) {
   let meta, session, parent, turn, started, complete, latest, applied, restored, workspace
-  let agentPath, delegated = false, questionProvider
+  let agentPath, delegated = false, questionProvider, lastResponse
   // Codex can send AGENTS.md and a task before the same response.
   let pendingRules = false, rulesProvider, workerTools = false, firstTurn
   const countedRules = new Set()
@@ -208,7 +219,7 @@ export async function summarize(records, id, index, observation = {}, home, depe
         rulesProvider = undefined
         started = item.turn_id
         firstTurn ??= started
-        turn = complete = latest = restored = undefined
+        turn = complete = latest = restored = lastResponse = undefined
         state = 'running'
         calls.clear()
         pending.clear()
@@ -263,6 +274,7 @@ export async function summarize(records, id, index, observation = {}, home, depe
       complete = latest = undefined
       const rid = item.response_id
       const own = meta && started && item.thread_id === id && [session, id].includes(item.session_id) && item.turn_id === started
+      lastResponse = own && rid
       if (own && !rid) missing++
       const fresh = own && rid && !replies.has(rid)
       // Only the worker's first confirmed response can attest to its initial
@@ -321,9 +333,16 @@ export async function summarize(records, id, index, observation = {}, home, depe
   if (missing) observation.missingResponseIds = missing
   if (unmatched) {
     observation.unmatchedReplies = unmatched
-    // Keep response references only in the scanner's memory. A late response
-    // or a conflict can change this tally even when the rollout is unchanged.
-    if (dependencies) for (const rid of replies) dependencies.set(rid, index.get(rid))
+    // A root cannot be reviewed until its last response matches a selected
+    // provider. Children publish running counts even for unselected routes.
+    if (dependencies) {
+      if (!parent && !latest && lastResponse && !index.get(lastResponse)) {
+        dependencies.finalResponse = lastResponse
+      } else {
+        dependencies.replies = new Map()
+        for (const rid of replies) dependencies.replies.set(rid, index.get(rid))
+      }
+    }
   }
   // A tool-owned worker may supply statistics, never an idle-review target.
   if (observation.worker || !trusted || !turn || !latest || !Number.isFinite(complete) || !threadId.test(started) ||
@@ -649,12 +668,12 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
     output = path.join(home, 'pirten-handoff'), cache = {}} = {}) {
   const ledger = path.join(output, 'reviews')
   const tracking = path.join(output, 'subagents.json')
-  const known = new Map()
+  const known = new Map(), archive = {}
   let children, previous, dirty = false
   return async (settings, commands, active) => {
     if (!existsSync(path.join(home, 'state_5.sqlite'))) throw new Error('missing-index')
     const since = settings.reviewSince
-    const rows = await lookup(home, since)
+    const rows = await lookup(home, since, false, archive)
     if (!children) {
       try {
         const saved = JSON.parse(await readFile(tracking, 'utf8'))
@@ -682,15 +701,18 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
           prior.parent !== parentOf(row) || prior.kind !== row.thread_source) continue
       checks.push(stamp(prior.path).then(version => {
         if (!equal(version, prior.version)) return
-        if (prior.dependencies.size) incomplete.set(row.id, prior.dependencies)
+        if (prior.dependencies.finalResponse || prior.dependencies.replies?.size) incomplete.set(row.id, prior.dependencies)
         else unchanged.add(row.id)
       }, () => {}))
     }
     await Promise.all(checks)
     if (incomplete.size) {
       index = await responseIndex(usage, cache).catch(() => undefined)
-      for (const [id, dependencies] of incomplete) {
-        if (index && [...dependencies].every(([rid, entry]) => index.get(rid) === entry)) unchanged.add(id)
+      for (const [id, {finalResponse, replies}] of incomplete) {
+        if (!index) break
+        const waiting = finalResponse ? !settings.providers.includes(index.get(finalResponse)?.provider)
+          : [...replies].every(([rid, entry]) => index.get(rid) === entry)
+        if (waiting) unchanged.add(id)
       }
     }
     const update = (id, record) => {
@@ -717,7 +739,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
           row.thread_source === 'pirten_worker' || row.thread_source === 'pirten_manager')) continue
       const record = {archived, updatedAt, state: 'unverified', ...(parent && {parent})}
       let file, version, target, status
-      const dependencies = new Map()
+      const dependencies = {}
       const remember = next => known.set(id, {path:row.rollout_path, parent, kind:row.thread_source,
         version, updatedAt, next, dependencies})
       try {
@@ -739,7 +761,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         if (child) update(id, {...record, review: status})
         if (status !== 'due') {
           const next = status === 'waiting' && target ? target.finished + (child ? childIdle : idle) : Infinity
-          if (!historical && (target || dependencies.size || ['error','aborted','running','waiting'].includes(record.state))) {
+          if (!historical && (target || record.unmatchedReplies || ['error','aborted','running','waiting'].includes(record.state))) {
             remember(next)
           }
           continue
@@ -804,5 +826,12 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
       previous = settings
       dirty = false
     }
+    // Only skip archival bookkeeping after all these rows have been saved.
+    // Missing files and interrupted reads must be checked on the next pass.
+    if (!dirty && archive.seen !== archive.complete && rows.every(row => {
+      if (!row.archived) return true
+      const saved = children[row.id]
+      return saved?.archived && saved.updatedAt === row.updated_at_ms && !['missing','unreadable'].includes(saved.state)
+    })) archive.complete = archive.seen
   }
 }
