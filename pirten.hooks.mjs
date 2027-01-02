@@ -4,7 +4,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
 import path from 'node:path'
-import { cleanupReadBrief, findRollout, selectedProviders, threadSurface } from './handoff.mjs'
+import { cleanupReadBrief, expireRetainedBriefs, findRollout, selectedProviders, threadSurface } from './handoff.mjs'
 import { pauseUsage, followUsage as readUsage, fresh, requestKey, staleAfter } from './usage.mjs'
 export { rescan } from './usage.mjs'
 import { archiveQueue, createGuard, handoffDelay } from './mac-guard.mjs'
@@ -22,8 +22,10 @@ import { findDesktopCodex, resumeThread, threadId } from './successor.mjs'
 import { clearNotice, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, recoverSubagents, withdrawSubagents } from './subagent.mjs'
 import { observeChild } from './threads.mjs'
+import { workerRequest, workerResponse } from './worker-gateway.mjs'
+import { prepareImagePaths } from './images.mjs'
 import { pollDesktopArchives } from './windows-archive.mjs'
-import { continuation, inScope, installedPlugin, magpieConfigDir } from './config.mjs'
+import { continuation, handoffRetentionHours, inScope, installedPlugin, magpieConfigDir } from './config.mjs'
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
@@ -240,7 +242,8 @@ function scheduleCleanup(reader) {
   // The gateway can finish slightly before Codex flushes its usage record.
   const task = setTimeout(async () => {
     try {
-      const result = await cleanupReadBrief(home, reader)
+      const result = await cleanupReadBrief(home, reader, undefined, undefined,
+        settings?.handoffRetentionHours ?? handoffRetentionHours())
       if (result !== 'waiting') {
         if (checked.size >= 256) checked.delete(checked.values().next().value)
         checked.add(reader)
@@ -301,7 +304,9 @@ const childOutcomes = new Set(['subagent-queued', 'subagent-interrupted', 'app-s
   'history-unreadable', 'codex-missing', 'app-server-failed', 'subagent-early-limit', 'subagent-loop-guard'])
 
 async function reportSubagents(request, status) {
-  if (['subagent-resumed', 'handled', 'cancelled'].includes(status)) return clearNotice(home, request.id, undefined, 'child')
+  if (['subagent-resumed', 'handled', 'cancelled', 'parent-unselected'].includes(status)) {
+    return clearNotice(home, request.id, undefined, 'child')
+  }
   if (!childOutcomes.has(status) || (status === 'app-server-failed' && !(request.retry >= 3))) return
   const thread = await childThread(home, request.id) || request.id
   await notify(home, request.id, status, {thread, surface: await observedClient(home, thread).catch(() => undefined),
@@ -358,14 +363,15 @@ function schedule(request) {
         // Keep the original usage cursor key throughout this retry.
         if (!request.child) request = {...request, followChild: true}
         job.scope = {...attempt, child: true}
-        status = await continueSubagents(home, job.scope, {signal: job.controller.signal, deliveryMode: settings.deliveryMode,
+        status = await continueSubagents(home, job.scope, {usage, signal: job.controller.signal, deliveryMode: settings.deliveryMode,
           wake: async (dir, input) => {
             const command = findCodex() || await findDesktopCodex()
             return resumeThread(command, dir, input, false)
           },
           // The window's own Codex first, the other one as a fallback.
           codex: surface => surface === 'desktop' ? [findDesktopCodex, findCodex] : [findCodex, findDesktopCodex],
-          allowed: async () => selected(request.provider, job.scope) && savedOn(request.provider, job.scope) &&
+          // Both the interrupted child and the actual recipient must be selected.
+          allowed: async (provider = request.provider) => selected(provider, job.scope) && savedOn(provider, job.scope) &&
             !(settings.stopOnRejection && await isStopped(home, settings.resumeAfterStop))})
       }
       retry = retries(job.scope.child ? job.scope : request, status)
@@ -456,13 +462,17 @@ function stop() {
 export function onRequest(body, ctx) {
   if ((!macGuard && process.platform !== 'win32') || ctx.protocol !== 'responses' || ctx.signal?.aborted) return
   if (ctx.agent && !['codex', 'pirten_guard'].includes(ctx.agent) && !(macGuard && ctx.agent === 'belay')) return
+  const rewritten = ctx.options?.imagesAsPaths === true
+    ? prepareImagePaths(body, ctx, home, selectedProviders(ctx.options)) : undefined
   const session = typeof ctx.session === 'string' ? ctx.session : ctx.session?.id
+  workerRequest(body, ctx, session)
   const child = observeChild(body, {session, kind: ctx.kind, state: ctx.state})
   if (ctx.state && threadId.test(session)) ctx.state.guardSession = session
   observed.requestAt = Date.now()
   if (macGuard) {
     if (threadId.test(session) && !ctx.kind && !child) recentSession = session
-    return macGuard.onRequest(body, {...ctx, session, kind:ctx.kind || (child ? 'collab_spawn' : undefined)})
+    macGuard.onRequest(body, {...ctx, session, kind:ctx.kind || (child ? 'collab_spawn' : undefined)})
+    return rewritten
   }
   if (ctx.agent !== 'pirten_guard') {
     review(ctx.options)
@@ -470,12 +480,14 @@ export function onRequest(body, ctx) {
   }
   if (ctx.options || !settings) configure(ctx.options || {})
   ctx.report?.(timer ? 'ready' : 'skipped', 0)
+  return rewritten
 }
 
 // A failed capture can also mean a cancelled stream or a very large reply.
 // Wake the durable reader immediately, but only an actual upstream 400 and
 // the matching Codex task_complete authorize a transfer.
 export function onResponse(reply, ctx) {
+  workerResponse(reply, ctx)
   if ((!wake && !macGuard) || ctx.signal?.aborted || !threadId.test(ctx.state?.guardSession)) return
   const first = !observed.responseAt
   observed.responseAt = Date.now()
@@ -506,7 +518,8 @@ function configure(options) {
     delaySeconds: options?.delaySeconds,
     enabled: options?.enabled !== false,
     stopOnRejection: options?.stopOnRejection !== false,
-    resumeAfterStop: options?.resumeAfterStop
+    resumeAfterStop: options?.resumeAfterStop,
+    handoffRetentionHours: handoffRetentionHours(options)
   }
   for (const job of running.values()) if (!selected(job.provider, job.scope)) job.controller.abort()
   const off = !providers.size || !settings.enabled
@@ -642,11 +655,21 @@ if (pluginHost && (refreshStatus || macGuard)) {
   try {
     const savedOptions = () => readPluginOptions(config, folder)
     const options = savedOptions()
-    if (options && macGuard) void macGuard.start(options).catch(logError)
-    else if (options) configure(options)
     if (options) {
+      // Expiry must keep running even when automatic continuation is off.
+      let cleaningFiles = false
+      const sweep = async () => {
+        if (cleaningFiles) return
+        cleaningFiles = true
+        try { await expireRetainedBriefs(home) } catch (error) { logError(error) }
+        finally { cleaningFiles = false }
+      }
+      void sweep()
+      setInterval(sweep, 60_000).unref()
+      if (macGuard) void macGuard.start(options).catch(logError)
+      else configure(options)
       const guard = createNativeGuard(home, {
-        options: savedOptions,
+        options: savedOptions, usage,
         gateway: macGuard ? undefined : schedule,
         status(value) { observed.xingchi = value; refreshStatus?.() },
         report(id, outcome) {

@@ -44,7 +44,11 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.doesNotMatch(html, /id="queueHandoff"/)
   assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
-  assert.match(html, /自动接续主会话和子代理/)
+  assert.match(html, /自动守护.*Pirten 和星驰总开关/)
+  assert.match(html, /Pirten 守护.*新会话接续/)
+  assert.match(html, /星驰守护.*原会话原生压缩/)
+  assert.match(html, /用 Codex 原生失败记录为 Pirten 补接/)
+  assert.doesNotMatch(html, /星驰直连|官方 Codex 直连|XINGCHI_API_KEY/)
   for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
     assert.match(text, /GPT.*100 轮.*100 次调用.*250K/)
     assert.doesNotMatch(text, /Gemini|140 轮/i)
@@ -94,7 +98,7 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   }
   assert.match(html, /<details id="provider-choices"[^>]* hidden>/)
   assert.match(html, /所有子代理都记录，只有勾选的供应商才会自动补审/)
-  assert.match(html, /桌面主会话只通过现有连接补审/)
+  assert.match(html, /桌面会话空闲时可在后台补审。你回到 Codex 操作时，插件会停止后台补审，让出会话/)
   assert.match(html, /2 次有效提问和 15 次助手回复/)
   assert.doesNotMatch(html, /tabMode|新标签页/)
   // Magpie retains the parsed sidebar URL while resolving files from the live package.
@@ -172,6 +176,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', mi
   }
   element('fieldset').disabled = true
   element('#provider-choices').append(new Element('summary'))
+  element('#xingchi-provider-choices')?.append(new Element('summary'))
   for (const name of ['handoff', 'review', 'privacy']) {
     const tab = element('#' + name + '-tab')
     tab.tag = 'button'
@@ -180,7 +185,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', mi
     element('.settings-tabs').append(tab)
     element('#' + name + '-panel').hidden = name !== 'handoff'
   }
-  const magpie = {ready: Promise.resolve(), read: async () => list, options: {
+  const magpie = {ready: Promise.resolve(), read: async key => { assert.equal(key, 'providers:list'); return list }, options: {
     get: async () => initial,
     set: async next => {
       if (failSave) throw new Error('save-failed')
@@ -204,7 +209,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', mi
     update(css) { runtimeCSS = css; refresh() },
     failSaving() { failSave = true },
     focused: () => focused,
-    button: id => [...element('#providers').children, ...element('#available-providers').children]
+    button: (id, prefix = '') => [...element('#' + prefix + 'providers').children, ...element('#' + prefix + 'available-providers').children]
       .find(button => button.dataset.provider === id)
   }
 }
@@ -221,11 +226,12 @@ async function statusFiles(t) {
   }
 }
 
-test('direct Xingchi settings never add a Magpie route, and platform stops resume independently', async t => {
+test('Xingchi selects Magpie providers while the Pirten native switch and platform stop stay independent', async t => {
   const {css} = await statusFiles(t)
   const initial = {providers:[],resumeAfterStop:45}
   const page = await settingsPage(initial, [{id:'xc'},{id:'XingchiAPI'},{id:'p2'}], await css({xingchi:'off'}))
-  assert.equal(page.button('xc'),undefined)
+  assert.ok(page.button('xc'))
+  assert.ok(page.button('xc','xingchi-'))
   assert.ok(page.button('p2'))
   const toggle = page.element('#xingchiEnabled')
   assert.equal(toggle.checked,false)
@@ -245,6 +251,11 @@ test('direct Xingchi settings never add a Magpie route, and platform stops resum
   assert.ok(page.saved[0].xingchiSince >= start)
   assert.equal(page.saved[0].nativeFailures,false)
   assert.deepEqual(page.saved[0].providers,[])
+  assert.match(page.element('#xingchi-status').textContent,/选择 Magpie 供应商/)
+  await page.button('xc','xingchi-').handlers.click()
+  assert.deepEqual(page.saved.at(-1).xingchiProviders,['xc'])
+  assert.ok(page.saved.at(-1).xingchiProviderSince.xc >= start)
+  assert.equal(page.button('xc','xingchi-').parentElement,page.element('#xingchi-providers'))
   page.update(await css({xingchi:'listening'}))
   assert.equal(page.element('#runtime-state').textContent,'正在监控')
   page.update(await css({xingchi:'compacting'}))
@@ -271,8 +282,85 @@ test('direct Xingchi settings never add a Magpie route, and platform stops resum
   assert.equal(page.saved.at(-1).resumeAfterStop,45)
   assert.equal(page.saved.at(-1).xingchiSince,page.saved.at(-1).xingchiResumeAfter)
   page.update(await css({xingchi:'missing'}))
-  assert.match(page.element('#xingchi-status').textContent,/直连配置/)
+  assert.match(page.element('#xingchi-status').textContent,/选择 Magpie 供应商/)
   assert.equal(resume.hidden,true)
+})
+
+test('Magpie provider moves persist both assignments together, including when paused and after a failed save', async t => {
+  const {css} = await statusFiles(t)
+  const list = [{id:'pirten'},{id:'p2'},{id:'custom-xc',name:'星驰副号'}]
+  const page = await settingsPage({providers:['pirten','p2'],xingchiEnabled:true,
+    xingchiProviders:['custom-xc'],xingchiProviderSince:{'custom-xc':123}},list,await css({watching:true,xingchi:'blocked'}))
+  assert.equal(page.element('#runtime-state').textContent,'星驰已暂停')
+  assert.match(page.button('p2','xingchi-').textContent,/从Pirten移入/)
+  assert.match(page.button('custom-xc').textContent,/星驰副号（custom-xc）.*从星驰移入/)
+  const since = Date.now()
+  await page.button('p2','xingchi-').handlers.click()
+  assert.equal(page.saved.length,1)
+  assert.deepEqual(page.saved[0].providers,['pirten'])
+  assert.deepEqual(page.saved[0].xingchiProviders,['custom-xc','p2'])
+  assert.equal(page.saved[0].xingchiProviderSince['custom-xc'],123)
+  assert.ok(page.saved[0].xingchiProviderSince.p2>=since)
+  const loaded = await settingsPage(page.saved[0],list)
+  assert.equal(loaded.button('p2','xingchi-').parentElement,loaded.element('#xingchi-providers'))
+  await loaded.button('p2').handlers.click()
+  assert.deepEqual(loaded.saved[0].providers,['pirten','p2'])
+  assert.deepEqual(loaded.saved[0].xingchiProviders,['custom-xc'])
+  assert.deepEqual(loaded.saved[0].xingchiProviderSince,{'custom-xc':123})
+  loaded.failSaving()
+  await loaded.button('custom-xc').handlers.click()
+  assert.equal(loaded.saved.length,1)
+  assert.equal(loaded.button('custom-xc','xingchi-').parentElement,loaded.element('#xingchi-providers'))
+  assert.equal(loaded.button('custom-xc').parentElement,loaded.element('#available-providers'))
+})
+
+test('an older Pirten-only frame cannot silently take a Magpie supplier assigned to Xingchi', async () => {
+  const initial = {providers:['p2'],xingchiProviders:['xc'],xingchiEnabled:true,nativeFailures:false}
+  const missing = ['#xingchiEnabled','#xingchi-providers','#xingchi-available-providers','#xingchi-provider-choices',
+    '#xingchi-delivery','#xingchi-status','#xingchiStrategy','#nativeFailures']
+  const page = await settingsPage(initial,[{id:'p2'},{id:'xc'}],'','Win32',missing)
+  assert.equal(page.button('xc').hidden,true)
+  assert.equal(page.button('p2').hidden,false)
+  page.element('#enabled').checked = false
+  page.element('fieldset').handlers.change()
+  assert.equal(page.saved[0].enabled,false)
+  assert.deepEqual(page.saved[0].xingchiProviders,['xc'])
+  assert.equal(page.saved[0].nativeFailures,false)
+})
+
+test('worker status shows questions separately from active work without displaying message bodies', async () => {
+  const rows = [{short:'aaaa1111',state:'needs-input',question:'不应展示',firstTurnReplies:12,
+    questions:3,replies:17,confirmed:true,met:true},
+    {short:'bbbb2222',state:'running',questions:2,replies:15,confirmed:false,met:false}]
+  const css = ':root{--pirten-runtime:'+Buffer.from(JSON.stringify({at:Date.now(),watching:true,workers:rows})).toString('base64')+'}'
+  const page = await settingsPage({providers:['pirten'],workerRoot:'D:/work'},[{id:'pirten'}],css)
+  assert.equal(page.element('#worker-summary').textContent,'1 项进行中 · 1 项待答复')
+  const label = page.element('#worker-list').children[0].children[0].textContent
+  assert.equal(label,'aaaa1111 · 等待主代理答复')
+  assert.equal(page.element('#worker-list').children[0].children[1].textContent,'3 次提问 · 17 次回复 · 首段 12 次 · 已达 2/15')
+  assert.equal(page.element('#worker-list').children[1].children[1].textContent,'2 次提问 · 15 次回复 · 记录待核实')
+})
+
+test('worker dispatch requires a directory and changing the project resets write access', async () => {
+  const page = await settingsPage({providers:['pirten'],workerRoot:'',workerWrite:false}, [{id:'pirten'}])
+  const root = page.element('#workerRoot'), write = page.element('#workerWrite')
+  const change = async target => {
+    page.element('fieldset').handlers.change({target})
+    await new Promise(resolve => setImmediate(resolve))
+    return page.saved.at(-1)
+  }
+  assert.equal(write.disabled,true)
+  root.value = '"D:\\work"'
+  assert.equal((await change(root)).workerRoot,'D:\\work')
+  assert.equal(write.disabled,false)
+  write.checked = true
+  assert.equal((await change(write)).workerWrite,true)
+  root.value = 'D:\\other'
+  assert.equal((await change(root)).workerWrite,false)
+  root.value = ''
+  await change(root)
+  assert.equal(write.disabled,true)
+  assert.deepEqual(page.saved.at(-1).providers,['pirten'])
 })
 
 test('fresh installs monitor pirten, and mode changes survive reload and failed saves', async () => {
@@ -602,6 +690,49 @@ test('the last observed client determines the method and stale data loses its li
   page.update(await css({watching:true, client:'cli', at:Date.now()-90000}))
   assert.equal(page.element('#client').hidden, true)
   assert.equal(page.element('#runtime-state').textContent, '状态未知')
+})
+
+test('continuation editor saves zero for immediate deletion and restores the 24 hour default', async () => {
+  const html = await read('page/index.html')
+  const editor = runInNewContext(await read('page/customize.js') + '\ncreateContinuationEditor')
+  const events = {}
+  const controls = {}
+  const field = id => controls[id] ??= {id, addEventListener(event, fn) { this[event] = fn }}
+  const switches = ['imagesAsPaths','retainHandoff','includeTools'].map(id => {
+    const input = html.match(new RegExp('<input id="' + id + '"[^>]*>'))[0]
+    return Object.assign(field(id), {defaultChecked:input.includes(' checked')})
+  })
+  const hours = field('handoffRetentionHours')
+  const attrs = html.match(/id="handoffRetentionHours" type="number" min="(\d+)" max="(\d+)" value="(\d+)"/)
+  ;[, hours.min, hours.max, hours.defaultValue] = attrs
+  const prompts = ['handoffPrompt', 'subagentPrompt'].map(id => Object.assign(field(id), {defaultValue:'{brief}'}))
+  let saved
+  const panel = {querySelector: key => field(key.slice(1)), addEventListener(type, fn) { events[type] = fn },
+    querySelectorAll: key => ({'input[role="switch"]':switches, 'input[type="number"]':[hours], textarea:prompts})[key] || []}
+  const view = editor(panel, patch => { saved = patch; view.render(patch) })
+  view.render({})
+  assert.equal(field('imagesAsPaths').checked, false)
+  assert.equal(hours.value, '24')
+  assert.match(field('main-preview').textContent, /^接续订单管理\n【Pirten 自动接续 /)
+  field('retainHandoff').checked = false
+  events.change({target:field('retainHandoff')})
+  assert.equal(saved.handoffRetentionHours, 0)
+  assert.equal(hours.disabled, true)
+  assert.equal(field('retainHandoff').checked, false)
+  field('imagesAsPaths').checked = true
+  events.change({target:field('imagesAsPaths')})
+  assert.equal(saved.imagesAsPaths, true)
+  assert.equal(saved.handoffRetentionHours, 0)
+  field('retainHandoff').checked = true
+  events.change({target:field('retainHandoff')})
+  assert.equal(saved.handoffRetentionHours, 24)
+  assert.equal(hours.disabled, false)
+  hours.value = '48'
+  events.change({target:hours})
+  assert.equal(saved.handoffRetentionHours, 48)
+  field('reset-scope').click()
+  assert.equal(saved.imagesAsPaths, false)
+  assert.equal(saved.handoffRetentionHours, 24)
 })
 
 test('Mac 逐条区分接续、等待删除与同步归档，隐藏通知不修改接续设置',async t=>{

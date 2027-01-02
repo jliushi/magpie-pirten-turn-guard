@@ -324,7 +324,7 @@ function maskHeaderJson(text, cleanString = maskHeaders, strict = false) {
   }
 }
 
-function protect(text, maskSecrets, strict, inline) {
+export function protect(text, maskSecrets, strict, inline) {
   if (typeof text !== 'string' || !text) return text
   if (text.includes('pirten_ref:')) text = text.replace(copiedReference, '[已移除历史引用]')
   if (!maskSecrets) return text
@@ -480,6 +480,33 @@ function threadIds(body, ctx) {
 
 const startedAt = id => parseInt(id.replace(/-/g, '').slice(0, 12), 16)
 
+// Bun's onRequest runs before this sandbox. Strip local annotations before
+// routing, keeping them only for the lifetime of this request and its retries.
+function visitImages(input, visit) {
+  for (const item of input) {
+    const parts = item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output'
+      ? item.output : item?.content
+    if (!Array.isArray(parts)) continue
+    for (let i = 0; i < parts.length; i++) {
+      if (parts[i]?.type === 'input_image') visit(parts[i], parts, i)
+    }
+  }
+}
+
+export function onRequest(body, ctx) {
+  if (ctx.protocol !== 'responses' || ctx.options?.imagesAsPaths !== true || !Array.isArray(body?.input)) return
+  let paths
+  visitImages(body.input, part => {
+    if (typeof part.pirtenLocalImage !== 'string') return
+    paths ??= new Map()
+    paths.set(part.image_url, part.pirtenLocalImage)
+    delete part.pirtenLocalImage
+  })
+  if (!paths) return
+  ctx.state.imagePaths = paths
+  return body
+}
+
 export function onProvider(body, ctx) {
   const options = ctx.options || {}
   // "pirten_guard" is this plugin's own app-server client (idle review).
@@ -499,12 +526,22 @@ export function onProvider(body, ctx) {
   const magpie = options.protectMagpie === true
   const handoff = options.enabled !== false
   const cleanHistory = maskTools || maskCalls || maskReplies || maskSubagents || handoff
-  if (!cleanHistory && !magpie) return
+  const paths = options.imagesAsPaths === true && ctx.state?.imagePaths
+  if (!cleanHistory && !magpie && !paths) return
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider ?? 'pirten']
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || typeof body !== 'object') return
-  if (/^(?:xc|xingchi|xingchiapi)$/i.test(id) || /^https?:\/\/(?:api\.)?xingchiapi\.com(?:[:/]|$)/i.test(ctx.provider.origin || '')) return
+  if (Array.isArray(options.xingchiProviders) && options.xingchiProviders.includes(id)) return
+  if (/^https?:\/\/(?:api\.)?xingchiapi\.com(?:[:/]|$)/i.test(ctx.provider.origin || '')) return
   const input = Array.isArray(body.input) ? body.input : []
+  let converted = false
+  if (paths) visitImages(input, (part, parts, index) => {
+    const text = paths.get(part.image_url)
+    if (text) {
+      parts[index] = {type: 'input_text', text}
+      converted = true
+    }
+  })
   const child = (maskSubagents || handoff) && childRequest(body, ctx)
   const changed = { results: 0, calls: 0, replies: 0, delegated: 0 }
   // Handoff still removes copied references from results and delegated text.
@@ -549,7 +586,7 @@ export function onProvider(body, ctx) {
   }
   const { results, calls, replies, delegated } = changed
   const fields = magpie ? protectMagpieValues(body) : 0
-  if (!results && !calls && !replies && !delegated && !fields) return
+  if (!results && !calls && !replies && !delegated && !fields) return converted ? body : undefined
   // Counts only. This is how a live run can be confirmed without test requests.
   const session = thread ? thread.slice(0, 8) : '-'
   const counts = `results=${results} calls=${calls} replies=${replies} delegated=${delegated}`

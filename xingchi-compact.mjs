@@ -3,15 +3,15 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, readdir, rm } from 'node:fs/promises'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { inScope } from './config.mjs'
+import { inScope, xingchiProviders } from './config.mjs'
 import { openMacThread } from './desktop.mjs'
 import { digest, findRollout, handoffFolder, readHandoff, samePath, sessionId, turnKey } from './handoff.mjs'
 import { createExclusive, ownerAlive } from './launch.mjs'
 import { finalTask, readTail } from './native-failures.mjs'
 import { notify } from './runtime.mjs'
 import { isStopped, recordStop } from './stop.mjs'
-import { checkDirectRoute, environment, loadOriginal, openDesktopThread, withServer, writerHeld } from './successor.mjs'
-import { compactPrompt, xingchiFailure } from './xingchi.mjs'
+import { environment, loadOriginal, openDesktopThread, withServer, writerHeld } from './successor.mjs'
+import { compactPrompt, xingchiFailure, xingchiLimit, xingchiRoute } from './xingchi.mjs'
 import { windowAction } from './xingchi-window.mjs'
 
 const controlSocket = home => path.join(home, 'app-server-control', 'app-server-control.sock')
@@ -62,13 +62,13 @@ export async function reconcileCompactions(home, keep, command, open = withServe
     let job
     try { job = JSON.parse(await readFile(file, 'utf8')) } catch { continue }
     if (job?.id !== id || typeof job.turn !== 'string' || digest(job.turn).slice(0, 24) !== key ||
-        !Number.isSafeInteger(job.pid) || job.pid < 0 || !/^[\w.-]+$/.test(job.model) || !/^[\w.-]+$/.test(job.provider) ||
+        !Number.isSafeInteger(job.pid) || job.pid < 0 ||
         !Number.isSafeInteger(job.ended) || !Number.isSafeInteger(job.at) || job.at > now + 5000 ||
         !/^[a-f0-9]{64}$/.test(job.nativeError) || job.state !== 'compacting') continue
-    const allowed = keep(job.provider, job)
+    const allowed = xingchiRoute(job) && keep(job.provider, job)
     if (!existsSync(resume)) {
       if (!existsSync(receipt) && allowed && now - job.at <= maxAge && !await ownerAlive(job.pid, file)) {
-        pending.push({...job, direct: true, startedAt: job.ended, trigger: 'turn', recoveringCompact: true})
+        pending.push({...job, xingchi: true, startedAt: job.ended, trigger: 'turn', recoveringCompact: true})
       }
       continue
     }
@@ -89,7 +89,7 @@ async function readThread(server, job, cwd) {
   const {thread} = await server.call('thread/read', {threadId: job.id, includeTurns: false})
   if (thread?.id !== job.id || thread.parentThreadId || thread.ephemeral || !thread.cwd ||
       (thread.threadSource && thread.threadSource !== 'user') || !samePath(thread.cwd, cwd) ||
-      thread.modelProvider !== job.provider || thread.model !== job.model) return
+      thread.modelProvider !== job.modelProvider || thread.model !== job.model) return
   return thread
 }
 
@@ -109,7 +109,7 @@ const idle = thread => thread?.canAcceptDirectInput === true && ['idle', 'system
 async function unchanged(file, job) {
   const end = finalTask(await readTail(file))
   return end?.turn === job.turn && end.ended === job.ended && !!end.error &&
-    digest(JSON.stringify(end.error)) === job.nativeError && xingchiFailure(end.error) === 'turn'
+    digest(JSON.stringify(end.error)) === job.nativeError && xingchiLimit(end.error, job) === 'turn'
 }
 
 function userTookOver(tail, turn) {
@@ -186,12 +186,13 @@ async function windowContinuation(server, job, active, waitMs) {
 
 export async function compactXingchi(home, request, {binaries, options, deliver, open = withServer, action = windowAction,
     phase = () => {}, held = writerHeld, waitMs = 180_000, openDesktop = process.platform === 'darwin' ? openMacThread : openDesktopThread} = {}) {
-  const {id, provider, model, turn, ended, nativeError} = request
-  if (!request.direct || !nativeError || request.trigger !== 'turn' || !sessionId.test(id) || !turn) return 'skipped'
+  const {id, provider, modelProvider, model, turn, ended, nativeError, usage} = request
+  if (!request.xingchi || !xingchiRoute(request) || !nativeError || request.trigger !== 'turn' || !sessionId.test(id) || !turn) return 'skipped'
   async function active() {
     if (request.signal?.aborted || !request.active() || await isStopped(home, request.resumeAfterStop, true)) return false
     const current = options()
-    return current?.enabled !== false && current?.xingchiEnabled === true && current.xingchiStrategy !== 'handoff'
+    return current?.enabled !== false && current?.xingchiEnabled === true &&
+      xingchiProviders(current).has(provider) && current.xingchiStrategy !== 'handoff'
   }
   if (!await active()) return 'continued'
   const folder = handoffFolder(home, id, await turnKey(home, id, turn))
@@ -213,12 +214,13 @@ export async function compactXingchi(home, request, {binaries, options, deliver,
   const cwd = brief.cwd
   request.onScope?.({surface})
   if (!inScope(request.preferences, {surface, trigger: 'turn'}) || !await active()) return 'out-of-scope'
-  const job = {id, provider, model, turn, ended, nativeError, surface, trigger: 'turn',
+  const job = {id, provider, modelProvider, model, turn, ended, nativeError, usage, surface, trigger: 'turn',
     at: Date.now(), pid: process.pid, state: 'compacting'}
   if (request.recoveringCompact) {
     const prior = JSON.parse(await readFile(lock, 'utf8'))
     if (prior.state !== 'compacting' || prior.turn !== turn || prior.nativeError !== nativeError ||
-        prior.ended !== ended || prior.provider !== provider || prior.model !== model || prior.id !== id) return 'duplicate'
+        prior.ended !== ended || prior.provider !== provider || prior.modelProvider !== modelProvider ||
+        prior.model !== model || prior.id !== id) return 'duplicate'
     job.compactTurn = prior.compactTurn
     job.owner = prior.owner
   }
@@ -226,7 +228,6 @@ export async function compactXingchi(home, request, {binaries, options, deliver,
   async function ready(server, after = false, unloaded = false) {
     const thread = await readThread(server, job, cwd)
     if (unloaded ? thread?.status?.type !== 'notLoaded' : !idle(thread)) return false
-    await checkDirectRoute(server, source.turn, cwd)
     if (!await emptyQueue(server, id)) return false
     const [last, prev] = await turns(server, id)
     if (!samePath(await findRollout(home, id), file) || !await active()) return false
@@ -257,13 +258,12 @@ export async function compactXingchi(home, request, {binaries, options, deliver,
   }
   async function run(server, shared) {
     const thread = await readThread(server, job, cwd)
-    if (!thread) return 'continued'
+    if (!thread) return 'compact-settings'
     let window = false
     if (thread.status?.type === 'notLoaded') {
       if (shared) return 'not-loaded'
       window = await held(home, id)
       if (window && (request.deliveryMode === 'background' || !['cli', 'desktop'].includes(surface))) return 'locked'
-      await checkDirectRoute(server, source.turn, cwd)
       if (!await emptyQueue(server, id) || !await active()) return 'continued'
       if (!owned && !await unchanged(file, job)) return 'continued'
       if (!window) await loadOriginal(server, id, source.turn, cwd)
@@ -352,7 +352,7 @@ export async function compactXingchi(home, request, {binaries, options, deliver,
   if (owned) await claim(receipt, {...job, state: outcome})
   if (!await active()) return outcome
   if (options()?.xingchiFallback === true && (cause === 'turn' || outcome === 'compact-unavailable')) {
-    const fallback = cause === 'turn' ? {...request, compact: true, turn: compactEnd.turn,
+    const fallback = cause === 'turn' ? {...request, compact: true, turn: compactEnd.turn, usage: undefined,
       ended: compactEnd.ended, startedAt: compactEnd.ended, nativeError: digest(JSON.stringify(compactEnd.error))} : request
     return deliver(home, {...fallback, active: () => request.active() && options()?.xingchiFallback === true &&
       options()?.xingchiStrategy !== 'handoff'})

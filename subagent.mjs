@@ -11,6 +11,7 @@ import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, 
   sharedCallLimit, supportedModelProvider, threadLines, threadSurface, unsafeFailure, userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
 import { indexedThreads, parentOf, recentChildren } from './threads.mjs'
+import { scanLog, usageArchives } from './logs.mjs'
 import { continuation, defaultChildPrompt, inScope, renderTemplate } from './config.mjs'
 import { notifyHostParent } from './codexhost.mjs'
 import { notifyBelayParent } from './belay.mjs'
@@ -79,7 +80,10 @@ async function scan(home, file) {
     const at = Date.parse(record.timestamp)
     if (record.type === 'turn_context') seen.turn = item
     else if (record.type === 'token_usage_record') {
-      if (item.thread_id === seen.meta?.id && item.response_id) replies.add(item.response_id)
+      if (item.thread_id === seen.meta?.id) {
+        seen.lastReply = item
+        if (item.response_id) replies.add(item.response_id)
+      }
     } else if (record.type === 'event_msg') {
       if (item.type === 'thread_settings_applied' && item.thread_id === seen.meta?.id) seen.applied = item.thread_settings
       if (item.type === 'task_started') {
@@ -135,6 +139,42 @@ async function open(home, id) {
   if (!threadId.test(id)) return
   const file = await findRollout(home,id,'desktop')
   if (file) return scan(home, file)
+}
+
+// Siblings share the root session, even when they use another supplier. Only
+// the destination's own response ID identifies the provider behind a group.
+async function parentProvider(usage, reply) {
+  const providers = new Set()
+  for (const file of [usage, ...(await usageArchives(usage)).reverse()]) {
+    await scanLog(file, row => {
+      if (row?.response_id !== reply.response_id || row.session !== reply.thread_id || row.kind ||
+          row.status !== 200 || (row.upstream_status != null && row.upstream_status !== 200) ||
+          !isLocalCodexUsage(row, row.agent === 'belay' ? 'belay' : {includeGuard: true}) ||
+          !['/v1/responses', '/backend-api/codex/responses'].includes(row.ep?.split(' → ')[0])) return
+      const model = row.req || row.provider + '/' + row.model
+      if (model === reply.model || (!row.req && row.model === reply.model)) providers.add(row.provider)
+    })
+    if (providers.size) break
+  }
+  if (providers.size === 1) return providers.values().next().value
+}
+
+function parentAccess(usage, allowed) {
+  // Cache the lookup only within this delivery. Recheck the live selection
+  // on every attempt, including a recovered queue or a different successor.
+  let previous, provider
+  return async seen => {
+    const reply = seen?.lastReply
+    if (!usage || !reply?.response_id || !reply.model || reply.thread_id !== seen.meta.id ||
+        (reply.session_id && reply.session_id !== reply.thread_id) || !reply.turn_id ||
+        reply.turn_id !== seen.turn?.turn_id || reply.turn_id !== seen.end?.turn || reply.model !== seen.turn.model ||
+        (seen.applied?.model && seen.applied.model !== reply.model)) return false
+    if (previous?.response_id !== reply.response_id || previous.thread_id !== reply.thread_id || previous.model !== reply.model) {
+      provider = await parentProvider(usage, reply)
+      previous = reply
+    }
+    return Boolean(provider) && allowed(provider)
+  }
 }
 
 // Codex keeps this file locked while a process has the thread loaded. A killed
@@ -254,6 +294,10 @@ let writes = 0
 async function replace(file, text) {
   const tmp = file + '.' + process.pid + '.' + (++writes) + '.tmp'
   await writeFile(tmp, text, {mode: 0o600})
+  return commitReplacement(tmp, file)
+}
+
+export async function commitReplacement(tmp, file) {
   for (let attempt = 0; ; attempt++) {
     try { return await rename(tmp, file) } catch (error) {
       // Windows refuses while a scanner still has the old file open.
@@ -624,6 +668,11 @@ async function post(home, request, claims, options, sent, limited) {
     if (!['desktop', 'codexhost', 'belay'].includes(surface)) return close(home, list, 'unsupported-surface')
   }
   if (!surface) return close(home, list, 'unsupported-surface')
+  // A lost acknowledgement can leave a real queued notice. Recover it below
+  // so follow() can withdraw it if the destination is no longer selected.
+  if (!list.some(record => record.attempt) && !await options.parentAllowed(target.seen)) {
+    return close(home, list, 'parent-unselected')
+  }
   if (surface === 'belay' || surface === 'codexhost') {
     const attempt = {thread: target.thread, clientId: 'pirten-child-' + list[0].child, notified: now()}
     if (!await allowed() || signal?.aborted) return close(home, list, 'cancelled')
@@ -631,7 +680,7 @@ async function post(home, request, claims, options, sent, limited) {
     await close(home, list, 'sending', attempt)
     const current = async () => {
       const latest = await open(home, target.thread)
-      return !signal?.aborted && await allowed() && !changed(latest)
+      return !signal?.aborted && await allowed() && !changed(latest) && await options.parentAllowed(latest)
     }
     let delivered = false
     try {
@@ -678,6 +727,7 @@ async function post(home, request, claims, options, sent, limited) {
       }
       const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
       if (signal?.aborted || !await allowed()) return close(home, left, 'cancelled')
+      if (!await options.parentAllowed(await open(home, target.thread))) return 'parent-unselected'
       for (const record of left) await update(home, record, {attempt})
       for (const record of left) record.attempt = attempt
       await app.call('thread/queue/add', {threadId: target.thread, clientUserMessageId: attempt.clientId,
@@ -712,7 +762,7 @@ async function wakeParent(home, thread, seen, list, options, commands) {
     const reply = await app.call('thread/turns/list', {threadId: thread, limit: 1, sortDirection: 'desc'})
     const latest = reply.data[0]
     if (latest?.id === turn.turn_id && latest.status === 'completed' && !latest.error &&
-        !options.signal?.aborted && await options.allowed()) return entries[0]
+        !options.signal?.aborted && await options.allowed() && await options.parentAllowed(await open(home, thread))) return entries[0]
   }
   if (await writerLock(home, thread, options.mac) === 'held') {
     // Mac 由持锁客户端消费队列。只在 Windows 上尝试共享控制通道。
@@ -743,7 +793,7 @@ async function follow(home, thread, list, options, justSent) {
   let seen = await open(home, thread)
   // Archived or deleted. A withdrawal can still reach the queue.
   if (!seen) return 'missing'
-  const off = async () => signal?.aborted || !await allowed()
+  const off = async () => signal?.aborted || !await allowed() || !await options.parentAllowed(seen)
   const surface = await threadSurface(home, seen.meta, thread, Boolean(options.mac))
   const commands = [list[0].codex, ...await candidates(options.codex, surface)].filter(Boolean)
   let waiting = list
@@ -763,7 +813,7 @@ async function follow(home, thread, list, options, justSent) {
   }
   // Codex does not run its queue after a stopped turn, so there is nothing to
   // open until the user sends a message there.
-  if (!await delivered() && !seen.aborted) {
+  if (!await delivered() && !seen.aborted && !await off()) {
     if (await wakeParent(home, thread, seen, waiting, options, commands).catch(() => false)) {
       await poll(10)
     } else if (options.deliveryMode !== 'background' && surface === 'desktop' &&
@@ -839,7 +889,8 @@ async function deliver(home, request, claims, options) {
 export async function continueSubagents(home, request, options = {}) {
   if (!inScope(request.preferences, request)) return 'out-of-scope'
   const settings = {pause: sleep, now: Date.now, start: appServer, desktop: openDesktopThread,
-    allowed: async () => true, ...options}
+    allowed: async (provider = request.provider) => provider === request.provider, ...options}
+  settings.parentAllowed ??= parentAccess(settings.usage, settings.allowed)
   // Failures already claimed for this request. A subagent since given more work
   // no longer lists as failed, but its message may still be on the way.
   const earlier = async () => (await records(home)).filter(record => record.root === request.id &&

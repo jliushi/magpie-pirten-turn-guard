@@ -5,7 +5,7 @@ import {request} from 'node:https'
 import os from 'node:os'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
-import {branchPrompt, briefPrompt, findRollout, handoffError, promptFor, sessionId, sourceSnapshot} from './handoff.mjs'
+import {branchPrompt, briefPrompt, digest, findRollout, handoffError, promptFor, sessionId, sourceSnapshot} from './handoff.mjs'
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 
@@ -184,7 +184,7 @@ export async function launchBelay(turn,brief,saved,options) {
       sameSettings(original,session) && await failedTurn(client,ws,original,turn,options.kind,includeCommands) && await options.current()
     if (!await safe(session,options.includeCommands)) return 'belay-source-changed'
     const name='pirten-'+brief.source.slice(-12)
-    const title='Pirten 接续 · '+(path.basename(brief.cwd)||'Codex').slice(0,70)+' · '+brief.source.slice(-6)
+    const title=brief.handoffTitle || 'Pirten 接续 · '+(path.basename(brief.cwd)||'Codex').slice(0,70)+' · '+brief.source.slice(-6)
     // 用户能在执行期间修改推理强度。以 Belay 当前选项为准，发消息前再核对。
     const {model,effort,approvals,extended_context,speed}=session.settings
     const settings={model,effort,approvals,extended_context,...(speed?{speed}:{})}
@@ -223,7 +223,7 @@ export async function launchBelay(turn,brief,saved,options) {
     const sent=await send(briefPrompt(brief,saved),branch)
     // 发送回执只有 Belay 消息编号。Codex 轮次要在读完摘要后通过这条消息核对。
     if (sent) options.onHandoff?.(reader,undefined,{ws,sourceId:session.id,readerId:created.id,
-      entryId:sent.id,entryTurn:sent.turn,settings:session.settings,endpoint:session.endpoint})
+      entryId:sent.id,entryTurn:sent.turn,promptDigest:digest(sent.body.text),settings:session.settings,endpoint:session.endpoint})
     return sent?'belay-started':'belay-send-stopped'
   } catch {
     return stage==='read'?'belay-unavailable':'belay-'+stage+'-unconfirmed'
@@ -238,7 +238,7 @@ async function readerAccepted(home,client,ticket) {
   const list=await client.sessions(ws)
   const follow=ticket.verifiedReader && ticket.runningCommands?.length>0
   const seen=new Set([source])
-  let parent=source, current=reader
+  let parent=source, current=reader, promptDigest=proof.promptDigest
   // 恢复等待时若中间会话已关闭，使用已核实的下一条交接消息。
   // 两段回执必须仍然相连，且中间会话不能已经恢复。
   if (proof.receiptReader) {
@@ -248,6 +248,7 @@ async function readerAccepted(home,client,ticket) {
     seen.add(reader)
     parent=reader
     current=proof.receiptReader
+    promptDigest=link.promptDigest
   }
   while (!seen.has(current)) {
     seen.add(current)
@@ -258,8 +259,10 @@ async function readerAccepted(home,client,ticket) {
       const direct=current===(proof.receiptReader || reader)
       if ((direct && child.id!==readerId) || !eligible(child,{cwd,model:settings.model}) || !sameSettings(child,proof)) return
       const entries=await client.entries(ws,child.id)
-      const prompt=promptFor(parent,path.join(home,'pirten-handoff',parent,'brief.json'))
-      const sent=entries.find(e=>e.session_id===child.id && e.body?.type==='user' && e.body.provider_turn && e.body.text===prompt &&
+      const folder=path.join(home,'pirten-handoff',parent)
+      const legacy=promptFor(parent,path.join(folder,'brief.json'))
+      const matchesPrompt=text=>typeof text==='string' && (promptDigest ? digest(text)===promptDigest : text===legacy)
+      const sent=entries.find(e=>e.session_id===child.id && e.body?.type==='user' && e.body.provider_turn && matchesPrompt(e.body.text) &&
         (!direct || (e.id===entryId && e.turn===entryTurn && e.body.provider_turn===readerTurn)))
       if (!sent) return
       const last=entries.at(-1), user=entries.findLast(e=>e.body?.type==='user')
@@ -277,6 +280,7 @@ async function readerAccepted(home,client,ticket) {
     const receipt=JSON.parse(await localFile(path.join(home,'pirten-handoff',parent,'launch.lock')))
     if (typeof receipt.reader!=='string' || !sessionId.test(receipt.reader) || !/^[0-9a-f]{64}$/.test(receipt.digest)) return
     current=receipt.reader
+    promptDigest=receipt.promptDigest
   }
 }
 

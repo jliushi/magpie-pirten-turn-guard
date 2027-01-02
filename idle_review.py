@@ -1,7 +1,9 @@
 """Local, read-only Codex history checks for the opt-in idle review scheduler."""
 from __future__ import annotations
 
+import ctypes as ct
 import gzip
+import hashlib
 import json
 import os
 import queue
@@ -13,9 +15,10 @@ import tempfile
 import threading
 import time
 import zlib
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -35,7 +38,8 @@ RETRY = 10 * 60 * 1000
 PER_PASS = 3  # after a long sleep many threads fall due at once
 UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}")
 SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
-CONTEXT = re.compile(r"^(?:# AGENTS\.md instructions|Sent by Codex from task |"
+AGENTS_HEADER = re.compile(r"^# AGENTS\.md instructions(?=\s|$)")
+CONTEXT = re.compile(r"^(?:Sent by Codex from task |"
                      r"<(?:environment_context|turn_aborted|subagent_notification|external_browser_tabs|codex_delegation|"
                      r"permissions instructions|collaboration_mode|system_reminder|send_user_message))")
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -61,6 +65,7 @@ class Target:
     # Codex never accepts direct input for a multi-agent v2 sub-agent.
     direct: bool = True
     requires_owner: bool = False
+    desktop: bool = False
     agent_path: str | None = None
     relay: str | None = None
     model_provider: str = "magpie"
@@ -114,7 +119,14 @@ def usage_index(rows, providers=None, exhausted=None):
                 and CALL_LIMIT.search(str(row.get("err") or ""))):
             exhausted.add((row["session"], row["provider"]))
         response = row.get("response_id")
-        if not response or row.get("status") != 200 or row.get("upstream_status") not in (None, 200):
+        if (not response or row.get("status") != 200 or row.get("upstream_status") not in (None, 200)
+                or row.get("usage_unknown") or row.get("err_type") == "agent_canceled"):
+            continue
+        output = row.get("out")
+        if output is not None and (not isinstance(output, (int, float)) or output <= 0):
+            continue
+        if (row["provider"] == "pirten" and (row.get("ws") or output is not None or row.get("stop") is not None)
+                and (row.get("stop") != "completed" or row.get("upstream_status") != 200 or not output)):
             continue
         model = row.get("req") or row["provider"] + "/" + row.get("model", "")
         item = (row.get("session"), row["provider"], model, bool((row.get("up_parts") or {}).get("tools")), REPLY_LIMIT)
@@ -122,17 +134,25 @@ def usage_index(rows, providers=None, exhausted=None):
     return index
 
 
-def question(content):
+def user_input(content):
     if isinstance(content, str):
         content = [{"text": content}]
-    return any(text and not CONTEXT.match(text) and not text.startswith("【Pirten 子代理补审】") for part in content
-               if (text := (part.get("text") or "").strip()))
+    rules = task = False
+    for part in content:
+        text = (part.get("text") or "").strip()
+        if AGENTS_HEADER.match(text):
+            rules = True
+        elif text and not CONTEXT.match(text) and not text.startswith("【Pirten 子代理补审】"):
+            task = True
+    return rules, task
 
 
 def summarize(events, thread, index, observation=None, home=None):
     """Keep counters, never the text of messages, commands or tool output."""
     meta = turn = started = complete = latest = applied = None
     agent_path = question_provider = parent = None
+    pending_rules, rules_provider = False, None
+    counted_rules = set()
     delegated = False
     answered = set()
     workspace = restored = None
@@ -185,9 +205,13 @@ def summarize(events, thread, index, observation=None, home=None):
                     return
                 observation.update(parent=parent, session=session)
         elif typ == "event_msg" and kind == "task_started":
+            if state != "waiting":
+                pending_rules = False
+            rules_provider = None
             state = "running"
             started = p["turn_id"]
             turn = complete = latest = restored = None
+            calls.clear()
             pending.clear()
             returned.clear()
             asked = False
@@ -210,6 +234,10 @@ def summarize(events, thread, index, observation=None, home=None):
                 complete = None
             else:
                 state = "completed"
+                if rules_provider and UUID.fullmatch(started or "") and rules_provider not in counted_rules:
+                    counted_rules.add(rules_provider)
+                    local_questions += 1
+                    counts[rules_provider][1] += 1
                 if parent and question_provider and UUID.fullmatch(started or "") and started not in answered:
                     answered.add(started)
                     local_questions += 1
@@ -223,12 +251,15 @@ def summarize(events, thread, index, observation=None, home=None):
                     == ["multi_agent.subagent_notification"]):
                 continue
             complete = None
-            if agent_path and kind == "agent_message" and p.get("recipient") == agent_path:
+            if kind == "message" and p.get("role") == "user":
+                rules, task = user_input(p.get("content", []))
+                pending_rules |= rules
+                if not agent_path:
+                    asked |= task
+            elif agent_path and kind == "agent_message" and p.get("recipient") == agent_path:
                 if any(part.get("type") == "input_text" and (part.get("text") or "").splitlines()[:1] == ["Message Type: NEW_TASK"]
                        for part in p.get("content", [])):
                     asked = delegated = True
-            elif not agent_path and kind == "message" and p.get("role") == "user":
-                asked |= question(p.get("content", []))
             elif p.get("call_id") and kind in ("function_call", "custom_tool_call"):
                 pending.add(p["call_id"])
             elif p.get("call_id") and kind in ("function_call_output", "custom_tool_call_output"):
@@ -253,6 +284,8 @@ def summarize(events, thread, index, observation=None, home=None):
                 if fresh:
                     stats = counts.setdefault(provider, [0, 0, False, False])
                     stats[0] += 1
+                    if pending_rules:
+                        rules_provider = rules_provider or provider
                     if parent and asked:
                         question_provider = question_provider or provider
                     stats[1] += int(asked and not parent)
@@ -261,6 +294,7 @@ def summarize(events, thread, index, observation=None, home=None):
                     calls.update(dict.fromkeys(pending, provider))
             pending.clear()
             returned.clear()
+            pending_rules = False
             asked = False
     if observation is not None and meta:
         observation.update(state=state if trusted else "unverified",
@@ -288,12 +322,13 @@ def summarize(events, thread, index, observation=None, home=None):
             permissions = review_permissions(workspace, restored)
     # A desktop handoff has the same originator as a CLI handoff. A missing
     # window record must never authorize taking a standalone writer.
-    requires_owner = not parent and not cli
-    if not parent and cli and origin == "pirten_guard":
-        requires_owner = home is None or surface(home, thread) not in ("cli", "shared")
+    successor = not parent and origin == "pirten_guard"
+    window = surface(home, thread) if successor and home else None
+    desktop = not parent and (origin in ("Codex Desktop", "codex_work_desktop") or window == "desktop")
+    requires_owner = (successor and window not in ("cli", "shared", "desktop")) or (desktop and meta["model_provider"] == "openai")
     return Target(thread, session, parent, started, latest[2], latest[1], latest[4], *counts[latest[1]], finished,
                   cwd, cli, permissions, direct=not (parent and meta.get("multi_agent_version") == "v2"),
-                  requires_owner=requires_owner, agent_path=agent_path, model_provider=meta["model_provider"])
+                  requires_owner=requires_owner, desktop=desktop, agent_path=agent_path, model_provider=meta["model_provider"])
 
 
 def workspace_policy(sandbox):
@@ -403,24 +438,94 @@ def indexed_parent(tid, source):
 
 
 def gateway_rows(file):
-    # A partial write at EOF or an old damaged line must not hide other agents.
     with (gzip.open if file.suffix == ".gz" else open)(file, "rb") as stream:
-        for line in stream:
-            if b'response_id' not in line and b'400' not in line:
-                continue
-            try:
-                row = json.loads(line.lstrip(b"\0"))
-            except (UnicodeError, ValueError):
-                continue
-            if isinstance(row, dict):
-                yield row
+        yield from gateway_records(stream)
+
+
+def gateway_records(lines):
+    # A partial write at EOF or an old damaged line must not hide other agents.
+    for line in lines:
+        if b'response_id' not in line and b'400' not in line:
+            continue
+        try:
+            row = json.loads(line.lstrip(b"\0"))
+        except (UnicodeError, ValueError):
+            continue
+        if isinstance(row, dict):
+            yield row
+
+
+def shared_reader(file, flags):
+    if sys.platform != 'win32':
+        return os.open(file, flags)
+    import msvcrt
+    # Keep rotation possible while the scheduler is idle. Python open() on
+    # Windows normally shares reads and writes but denies rename/delete.
+    read, share_read_write_delete, open_existing = 0x80000000, 7, 3
+    handle = same_tab.checked('usage', same_tab.kernel.CreateFileW, file, read, share_read_write_delete,
+                              None, open_existing, 0, None)
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        same_tab.kernel.CloseHandle(ct.c_void_p(handle))
+        raise
+
+
+class UsageReader:
+    stream = None
+
+    def close(self):
+        if self.stream:
+            self.stream.close()
+            self.stream = None
+
+    def open(self, file, identity):
+        if not self.stream or self.identity != identity:
+            self.close()
+            self.stream = open(file, 'rb', opener=shared_reader)
+            self.identity = identity
+        # Discard any buffered bytes from a previous snapshot before seeking.
+        self.stream.seek(0, os.SEEK_END)
+        return self.stream
+
+
+def complete_lines(stream, start, end):
+    stream.seek(start)
+    while start < end:
+        line = stream.readline(end - start)
+        if not line:
+            raise OSError("usage truncated during indexing")
+        if not line.endswith(b"\n"):
+            stream.seek(start)
+            break
+        start += len(line)
+        yield line
+
+
+def usage_file_version(file):
+    info = file.stat()
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
 
 
 def usage_version(folder):
     file = folder / "usage.jsonl"
     archives = sorted((folder / "usage-archive").glob("*.jsonl*"))
-    return (version(file) if file.exists() else None,
-            tuple((p, version(p)) for p in archives if p.is_file()))
+    return (usage_file_version(file) if file.exists() else None,
+            tuple((p, usage_file_version(p)) for p in archives if p.is_file()))
+
+
+def usage_boundary(stream, offset):
+    length = min(offset, 256)
+    stream.seek(offset - length)
+    tail = stream.read(length)
+    if len(tail) != length:
+        raise OSError("usage truncated during indexing")
+    return hashlib.sha256(tail).digest()
+
+
+def merge_usage(index, updates):
+    for rid, row in updates.items():
+        index[rid] = row if index.get(rid, row) == row else None
 
 
 def child_usage(folder, cache, stamp):
@@ -428,23 +533,49 @@ def child_usage(folder, cache, stamp):
         return cache["index"]
     current_stamp, archives = stamp
     if archives != cache.get("archives"):
-        def retired():
-            for file, _ in archives:
-                try:
-                    yield from gateway_rows(file)
-                except (OSError, EOFError, zlib.error):
-                    # Missing responses stay unverified. Other archives and
-                    # the live file remain useful for independent children.
-                    continue
-        cache["past_exhausted"] = set()
-        cache["past"] = usage_index(retired(), exhausted=cache["past_exhausted"])
+        past, past_exhausted = {}, set()
+        for file, _ in archives:
+            # A gzip checksum failure invalidates even the rows already read.
+            limits = set()
+            try:
+                part = usage_index(gateway_rows(file), exhausted=limits)
+            except (OSError, EOFError, zlib.error):
+                continue
+            if past:
+                merge_usage(past, part)
+            else:
+                past = part
+            past_exhausted.update(limits)
+        cache["past_exhausted"] = past_exhausted
+        cache["past"] = past
         cache["archives"] = archives
     file = folder / "usage.jsonl"
-    exhausted = cache["past_exhausted"].copy()
-    current = usage_index(gateway_rows(file), exhausted=exhausted) if current_stamp else {}
-    for rid, row in cache["past"].items():
-        current[rid] = row if current.get(rid, row) == row else None
-    cache.update(usageStamp=stamp, index=current, exhausted=exhausted)
+    prior, prior_archives = cache.get("usageStamp", (None, None))
+    reader = cache.get("reader")
+    append = False
+    limits = set()
+    added, boundary, offset = {}, None, 0
+    if current_stamp:
+        with nullcontext(reader.open(file, current_stamp[2:])) if reader else file.open('rb') as stream:
+            append = (prior and archives == prior_archives and current_stamp[2:] == prior[2:]
+                      and current_stamp[0] > prior[0] and usage_boundary(stream, cache['offset']) == cache['boundary'])
+            lines = complete_lines(stream, cache['offset'] if append else 0, current_stamp[0])
+            added = usage_index(gateway_records(lines), exhausted=limits)
+            offset = stream.tell()
+            boundary = usage_boundary(stream, offset)
+        # Later appends belong to the next tick. A rotation invalidates this one.
+        after = usage_file_version(file)
+        if after[2:] != current_stamp[2:] or (after[0] <= current_stamp[0] and after != current_stamp):
+            if reader:
+                reader.close()
+            raise OSError("usage changed during indexing")
+    elif reader:
+        reader.close()
+    current = cache["index"] if append else cache["past"].copy()
+    exhausted = cache["exhausted"] if append else cache["past_exhausted"].copy()
+    merge_usage(current, added)
+    exhausted.update(limits)
+    cache.update(usageStamp=stamp, index=current, exhausted=exhausted, boundary=boundary, offset=offset)
     return current
 
 
@@ -495,8 +626,9 @@ def track_children(home, folder, settings, cache, now):
     """Observe every child, including busy and unselected threads. Never dispatch from saved data."""
     since, _, _ = settings
     if settings != cache.get("settings"):
+        reader = cache.get("reader")
         cache.clear()
-        cache.update(settings=settings, dirty=True)
+        cache.update(settings=settings, dirty=True, reader=reader)
     file = home / "pirten-handoff" / "subagents.json"
     if "children" not in cache:
         try:
@@ -593,7 +725,7 @@ def assign(target, repo, ledger, current, deliver):
     mark = ledger / (sha + ".commit")
     claimed = False
 
-    def claim():
+    def claim(ready=lambda: True):
         nonlocal claimed
         if claimed or not current():
             return False
@@ -608,13 +740,14 @@ def assign(target, repo, ledger, current, deliver):
         except FileExistsError:
             receipt.unlink()
             return False
-        if not current():
-            mark.unlink()
-            receipt.unlink()
-            return False
-        # Do not automatically resend after an ambiguous write or a crash.
-        claimed = True
-        return True
+        try:
+            # Do not automatically resend after an ambiguous write or a crash.
+            claimed = current() and ready()
+            return claimed
+        finally:
+            if not claimed:
+                mark.unlink()
+                receipt.unlink()
 
     return deliver(target, review_prompt(repo, sha), claim)
 
@@ -651,10 +784,68 @@ def restore_after_review(rpc, target, turn, file):
     return True
 
 
-def direct_review(rpc, target, prompt, claim, shared=False, file=None):
+@lru_cache(maxsize=1)
+def windows_api():
+    ui, os_api = ct.WinDLL("user32"), ct.WinDLL("kernel32")
+    ui.GetForegroundWindow.restype = ct.c_void_p
+    ui.GetWindowThreadProcessId.argtypes = [ct.c_void_p, ct.POINTER(ct.c_uint32)]
+    os_api.OpenProcess.restype = ct.c_void_p
+    os_api.QueryFullProcessImageNameW.argtypes = [ct.c_void_p, ct.c_uint32, ct.c_wchar_p, ct.POINTER(ct.c_uint32)]
+    os_api.CloseHandle.argtypes = [ct.c_void_p]
+    return ui, os_api
+
+
+def desktop_available():
+    """Same as the native worker: input age and foreground app only."""
+    if sys.platform != "win32":
+        return False
+    try:
+        ui, os_api = windows_api()
+        last = (ct.c_uint32 * 2)(8, 0)
+        if not ui.GetLastInputInfo(ct.byref(last)):
+            return False
+        if (os_api.GetTickCount() - last[1]) % (1 << 32) >= 60000:
+            return True
+        hwnd, pid = ui.GetForegroundWindow(), ct.c_uint32()
+        if not hwnd or not ui.GetWindowThreadProcessId(hwnd, ct.byref(pid)):
+            return False
+        process = os_api.OpenProcess(0x1000, False, pid.value)
+        if not process:
+            return False
+        try:
+            name, size = ct.create_unicode_buffer(1024), ct.c_uint32(1024)
+            return bool(os_api.QueryFullProcessImageNameW(process, 0, name, ct.byref(size))
+                        and Path(name.value).name.lower() not in ("codex.exe", "chatgpt.exe"))
+        finally:
+            os_api.CloseHandle(process)
+    except (OSError, AttributeError, ct.ArgumentError):
+        return False
+
+
+def writer_held(lock):
+    # Restart Manager can return no PID even when a writer owns this file.
+    try:
+        with lock.open("rb") as stream:
+            stream.read(1)
+        return False
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def queued(rpc, tid):
+    page = rpc.call("thread/queue/list", {"threadId": tid})
+    return page.get("data") != [] or bool(page.get("nextCursor"))
+
+
+def direct_review(rpc, target, prompt, claim, shared=False, file=None, before_resume=None):
     """Never steer a running turn or fall back to the parent or a new thread."""
     if target.requires_owner and not shared:
         return "owner-required"
+    background = target.desktop and not shared
+    if background and not before_resume:
+        return "desktop-busy"
     if not target.permissions or not file:
         return "settings-unavailable"
     tid = target.thread
@@ -669,12 +860,12 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
         return "owner-busy"
     if not can_restore(rpc, target):
         return "settings-unavailable"
-    def queued():
-        page = rpc.call("thread/queue/list", {"threadId": tid})
-        return page.get("data") != [] or bool(page.get("nextCursor"))
-
-    if queued():
+    if queued(rpc, tid):
         return "queued-pending"
+    if background:
+        if not before_resume() or not desktop_available():
+            return "desktop-busy"
+        rpc.watch_desktop(tid)
     if shared:
         thread = rpc.call("thread/read", {"threadId": tid})["thread"]
         if ((target.parent or target.relay) and thread.get("id") == tid
@@ -692,9 +883,12 @@ def direct_review(rpc, target, prompt, claim, shared=False, file=None):
     if (not turns or turns[0]["id"] != target.turn or turns[0]["status"] != "completed"
             or turns[0].get("error")):
         return "changed"
-    if (target.parent or target.relay) and queued():
+    if (target.desktop or target.parent or target.relay) and queued(rpc, tid):
         return "queued-pending"
-    if not claim():
+    if background:
+        if not rpc.desktop_ready() or not claim(rpc.desktop_ready):
+            return "desktop-busy"
+    elif not claim():
         return "changed"
     result = rpc.call("turn/start", {
         "threadId": tid, "input": [{"type": "text", "text": prompt, "text_elements": []}],
@@ -714,6 +908,11 @@ class AppServer:
         self.messages = queue.Queue()
         self.sequence = 0
         self.owned = True
+        self.closed = threading.Event()
+        self.yielding = threading.Event()
+        self.desktop_writer = False
+        self.review_turn = None
+        self.completed = set()
         threading.Thread(target=self.read, daemon=True).start()
 
     def read(self):
@@ -746,19 +945,61 @@ class AppServer:
         deadline = time.monotonic() + 20
         while True:
             msg = self.messages.get(timeout=max(0, deadline - time.monotonic()))
+            if msg and msg.get("id") == 0 and "method" not in msg:
+                continue  # acknowledgement of our interrupt
+            if msg and msg.get("method") == "turn/completed":
+                p = msg["params"]
+                self.completed.add((p["threadId"], p["turn"]["id"]))
+                continue
             if msg is None or "error" in msg or "method" in msg and "id" in msg:
                 raise ValueError("codex-unavailable")
             if msg.get("id") == self.sequence:
                 return msg["result"]
 
+    def desktop_ready(self):
+        return not self.yielding.is_set() and desktop_available()
+
+    def watch_desktop(self, tid):
+        # Only used by a private stdio server, never by a proxy. Bound the
+        # time to give up the writer even if resume or turn/start stalls.
+        self.desktop_writer = True
+
+        def watch():
+            deadline = time.monotonic() + 30 * 60
+            while not self.closed.wait(0.25):
+                if time.monotonic() < deadline and self.desktop_ready():
+                    continue
+                self.yielding.set()
+                log(tid, "desktop-yield")
+                until = time.monotonic() + 2.5
+                while not self.review_turn and time.monotonic() < until:
+                    if self.closed.wait(0.05):
+                        return
+                turn = self.review_turn
+                if turn:
+                    try:
+                        self.notify("turn/interrupt", {"threadId": tid, "turnId": turn}, id=0)
+                    except (OSError, ValueError):
+                        pass
+                if not self.closed.wait(max(0, until - time.monotonic())):
+                    self.close()
+                return
+        threading.Thread(target=watch, daemon=True).start()
+
     def finish(self, tid, turn, restore):
+        self.review_turn = turn
+        # A quick rejection can finish before the turn/start reply arrives.
+        if (tid, turn) in self.completed:
+            self.messages.put({"method": "turn/completed", "params": {"threadId": tid, "turn": {"id": turn}}})
         # Keep the stdio server alive until the real turn finishes, without
         # blocking the scheduler or retaining any assistant text.
         def wait():
             try:
                 while (msg := self.messages.get()) is not None:
                     p = msg.get("params", {})
-                    if p.get("threadId") == tid and p.get("turn", {}).get("id") == turn:
+                    if (msg.get("method") == "turn/completed" and p.get("threadId") == tid
+                            and p.get("turn", {}).get("id") == turn):
+                        self.review_turn = None
                         # A completion can precede the last rollout write or idle notification.
                         for delay in (0, 0.15, 0.4, 1):
                             if delay:
@@ -774,19 +1015,23 @@ class AppServer:
                 log(tid, "review-restore-failed")
             finally:
                 self.close()
-        threading.Thread(target=wait).start()
-        limit = threading.Timer(30 * 60, self.close)
-        limit.daemon = True
-        limit.start()
+        if not self.desktop_writer:
+            limit = threading.Timer(30 * 60, self.close)
+            limit.daemon = True
+            limit.start()
         self.owned = False
+        threading.Thread(target=wait).start()
 
     def close(self):
+        if self.closed.is_set():
+            return
+        self.closed.set()
         try:
             self.process.stdin.close()
         except OSError:
             pass
         try:
-            self.process.wait(5)
+            self.process.wait(0.5 if self.desktop_writer else 5)
         except subprocess.TimeoutExpired:
             self.process.terminate()
             self.process.wait(5)
@@ -838,8 +1083,11 @@ def deliver(home, codex, file, target, prompt, claim, current):
     pid = same_tab.codex_owner(lock)
     if target.requires_owner and not pid:
         return "owner-required"
+    shared = bool(pid) or (target.desktop and writer_held(lock))
+    if target.desktop and not shared and not desktop_available():
+        return "desktop-busy"
     # The visible CLI can only be used for an exclusively owned main thread.
-    if (pid and target.cli and not target.parent and not target.requires_owner
+    if (pid and target.cli and not target.parent and not target.requires_owner and not target.desktop
             and surface(home, target.thread) not in ("desktop", "shared") and same_tab.codex_owner(file) == pid):
         same_tab.kernel.FreeConsole()
         if same_tab.kernel.AttachConsole(pid):
@@ -855,9 +1103,10 @@ def deliver(home, codex, file, target, prompt, claim, current):
         # A CLI successor may now be owned by the daemon, which has no console.
         if not surface(home, target.thread):
             return "busy"
-    rpc = AppServer(codex, bool(pid))
+    rpc = AppServer(codex, shared)
     try:
-        status = direct_review(rpc, target, prompt, claim, bool(pid), file)
+        status = direct_review(rpc, target, prompt, claim, shared, file,
+                             lambda: current() and not writer_held(lock) and not same_tab.codex_owner(lock))
     finally:
         if rpc.owned:
             rpc.close()
@@ -887,7 +1136,10 @@ def config(folder, home=None):
                     providers = []
             except FileNotFoundError:
                 pass
-        selected = {name for name in providers if name.lower() not in {"xc", "xingchi", "xingchiapi"}}
+        xingchi = opts.get("xingchiProviders")
+        selected = set(providers)
+        if isinstance(xingchi, list):
+            selected.difference_update(name for name in xingchi if isinstance(name, str))
         return since, selected, (opts.get("reviewRepo") or "").strip()
 
 
@@ -987,6 +1239,8 @@ def scan(home, folder, settings, cache, now, send, active):
             dispatched = status in ("submitted", "relayed", "relay-queued", "unconfirmed")
             if dispatched or status == "already-sent":
                 cache[tid] = stamp
+            elif target.desktop and status in ("desktop-busy", "owner-busy", "not-writable"):
+                cache["retry", tid] = now + 30000
             elif target.parent:
                 cache["retry", tid] = now + CHILD_IDLE
             elif status in ("no-commit", "owner-required", "owner-busy", "queued-pending"):
@@ -1007,10 +1261,15 @@ def scan(home, folder, settings, cache, now, send, active):
 
 
 def main():
+    with closing(UsageReader()) as reader:
+        run_scheduler(reader)
+
+
+def run_scheduler(reader):
     home = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex").resolve()
     folder = Path(os.getenv("XDG_CONFIG_HOME") or (Path.home() / ".config")) / "magpie"
     codex = sys.argv[1:]
-    cache = {}
+    cache = {"reader": reader}
 
     def send(*args):
         return deliver(home, codex, *args)

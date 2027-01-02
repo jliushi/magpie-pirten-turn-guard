@@ -16,9 +16,9 @@
       <h1>Pirten百轮守护</h1>
       <span id="runtime-state" role="status"></span>
     </header>
-    <p class="intro">Pirten 返回 HTTP 400 且本轮失败时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置。星驰到限时默认由官方 Codex 在原会话压缩上下文。压缩和继续任务会消耗额度。</p>
+    <p class="intro">Pirten 返回 HTTP 400 且本轮失败时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置。星驰轮数到限后，默认由 Codex 在原会话执行 /compact 并继续，会消耗额度。</p>
     <div id="pathway" hidden>
-      <span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
+      <span>Pirten</span><span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
     </div>
     <div class="client" id="client" hidden>
       <div class="client-row">
@@ -53,36 +53,44 @@
     </section>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
-        <h2 id="provider-title">Magpie 供应商 <small>可多选</small></h2>
-        <div id="providers" class="provider-list" role="group" aria-labelledby="provider-title"></div>
-        <details id="provider-choices" class="provider-choices" hidden>
-          <summary>选择供应商</summary>
-          <div id="available-providers" class="provider-list" role="group" aria-label="未选中的供应商"></div>
-        </details>
-        <p id="provider-status" role="status">正在读取供应商…</p>
-        <button id="retry-providers" type="button" hidden>重新读取</button>
-      </section>
-      <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
-        <label>
-          <span>自动接续主会话和子代理</span>
+        <label class="master-switch">
+          <span>自动守护 <small>Pirten 和星驰总开关</small></span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
+        <h2 id="provider-title">Magpie 供应商 <small>每组可多选，同一供应商只能选一组</small></h2>
+        <p id="provider-status" role="status">正在读取供应商…</p>
+        <button id="retry-providers" type="button" hidden>重新读取</button>
+        <h3 id="pirten-title" class="guard-title">Pirten 守护 <small>新会话接续</small></h3>
+        <div id="providers" class="provider-list" role="group" aria-labelledby="pirten-title"></div>
+        <details id="provider-choices" class="provider-choices" hidden>
+          <summary aria-label="选择 Pirten 守护的 Magpie 供应商">选择供应商</summary>
+          <div id="available-providers" class="provider-list" role="group" aria-label="可选的 Pirten 供应商"></div>
+        </details>
+      </section>
+      <section id="handoff-panel" class="settings-panel" role="tabpanel" aria-labelledby="handoff-tab">
         <div class="windows native-setting">
           <label>
-            <span>用 Codex 原生失败记录补接</span>
+            <span>用 Codex 原生失败记录为 Pirten 补接</span>
             <input id="nativeFailures" type="checkbox" role="switch" aria-describedby="native-help" checked>
           </label>
-          <small id="native-help">网关用量漏记时，插件会核对 Codex 在本机保存的失败原因。所选供应商的主会话须同时记录 HTTP 400 和到限原因。</small>
+          <small id="native-help">Magpie 漏记时，从 Codex 本机记录确认同一轮的 HTTP 400 和到限原因。</small>
         </div>
-        <div class="native-setting">
-          <label>
-            <span>星驰守护 · 官方 Codex 直连</span>
+        <div class="native-setting xingchi-settings">
+          <label class="guard-title">
+            <span id="xingchi-title">星驰守护 <small id="xingchi-strategy-name">原会话原生压缩</small></span>
             <input id="xingchiEnabled" type="checkbox" role="switch" aria-describedby="xingchi-help xingchi-status">
           </label>
-          <small id="xingchi-help">守护随 Magpie 插件启停。模型请求由官方 Codex 直连星驰。请先关闭旧插件对星驰的历史折叠。</small>
+          <div id="xingchi-providers" class="provider-list" role="group" aria-labelledby="xingchi-title"></div>
+          <details id="xingchi-provider-choices" class="provider-choices" hidden>
+            <summary aria-label="选择星驰守护的 Magpie 供应商">选择供应商</summary>
+            <div id="xingchi-available-providers" class="provider-list" role="group" aria-label="可选的星驰供应商"></div>
+          </details>
+          <small id="xingchi-help">按所选 ID 守护，沿用现有路由。星驰公告禁止通过 Magpie 网关转发请求。</small>
+          <p id="xingchi-status" role="status" hidden></p>
+          <button id="resumeXingchi" type="button" hidden>恢复星驰守护</button>
           <div id="xingchi-options" hidden>
             <label>
-              <span>星驰到限时</span>
+              <span>到限时</span>
               <select id="xingchiStrategy" aria-describedby="xingchi-action">
                 <option value="compact">原会话原生压缩</option>
                 <option value="handoff">新会话接续</option>
@@ -101,8 +109,6 @@
               <small id="xingchi-fallback-help">仅在无法启动原生压缩或压缩本身也被轮数上限拒绝时生效。结果未确认时会停止，避免重复发送。</small>
             </div>
           </div>
-          <p id="xingchi-status" role="status" hidden></p>
-          <button id="resumeXingchi" type="button" hidden>恢复星驰守护</button>
         </div>
         <p class="mac">Mac 终端默认通过 App Server 接续。使用原标签页时可安装 Python 3，再从插件目录运行 <code>sh bin/codex-guard</code>。</p>
         <div class="mac manual-handoff">
@@ -183,6 +189,15 @@
           <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">
         </label>
         <p class="mac" id="child-note">确认子代理因供应商 HTTP 400 中断后，给主会话排一条可见消息。主会话继续工作会消耗额度。已重新派发的任务会跳过。</p>
+        <details id="workers">
+          <summary>独立子代理 <small id="worker-summary"></small></summary>
+          <label for="workerRoot">允许的项目目录</label>
+          <input type="text" id="workerRoot" autocomplete="off" spellcheck="false">
+          <small>填入绝对路径后，主代理可为这个目录及其子目录派遣任务。留空关闭派遣。</small>
+          <label><span>允许分配修改代码的任务</span><input id="workerWrite" type="checkbox" role="switch"></label>
+          <small>在 Magpie 资料库中把本插件的工具启用给 Codex。派遣和追加任务会消耗 Pirten 守护所选供应商的额度。</small>
+          <div id="worker-list" aria-live="polite"></div>
+        </details>
         <label>
           <span class="windows">接续方式</span><span class="mac">终端接续方式</span>
           <select id="delivery-mode" aria-describedby="delivery-help">
@@ -194,11 +209,11 @@
         <small id="delivery-help"></small>
         <small id="xingchi-delivery" hidden></small>
         <label>
-          <span>平台限制使用时暂停自动接续</span>
+          <span>平台限制使用时暂停 Pirten 接续</span>
           <input id="stopOnRejection" type="checkbox" role="switch" checked>
         </label>
         <label>
-          <span>接续前等待</span>
+          <span>触发守护前等待</span>
           <select id="delay">
             <option value="1">1 秒</option>
             <option value="3">3 秒</option>
@@ -221,7 +236,7 @@
               <label class="mac"><input type="checkbox" name="targets" value="orca" checked>Orca 聊天</label>
               <label class="mac"><input type="checkbox" name="targets" value="belay" checked>Belay</label>
             </div>
-            <small>子代理单独生效，可只守护子代理。补派消息发往它所属的主会话。</small>
+            <small>Pirten 可只守护子代理。子代理和接收补派消息的主会话所用的供应商都要勾选。星驰守护仅处理 Codex 主会话。</small>
             <small class="windows">codex exec 仅在后台接续，原脚本的退出码和输出由原进程决定。</small>
             <small class="mac">桌面端、Belay 和子代理需同时开启上方对应开关。目标接续、待确认问题和 Belay 自动删除沿用专用文案。</small>
             <h3>触发条件</h3>
@@ -230,8 +245,8 @@
               <label><input type="checkbox" name="triggers" value="context" checked>单次输入上下文上限</label>
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
-            <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <small>GPT 单会话上限为 100 轮 / 100 次调用 / 250K 单次输入。</small>
+            <label>Pirten 接续包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
+            <small>Pirten GPT 用量按 100 轮 / 100 次调用 / 250K 单次输入估算。接续以实际报错为准。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -241,6 +256,11 @@
               <label>主会话图片<input id="imageCount" type="number" min="0" max="6" value="6"></label>
             </div>
             <small>提问数为 1 时只保留最新一条，更多时保留第一条和最近几条。进度、路径、图片填 0 可关闭。</small>
+            <label>图片转为本地路径<input id="imagesAsPaths" type="checkbox" role="switch"></label>
+            <small>对 Pirten 守护勾选的供应商，普通对话和接续都只发送图片的本地路径。默认关闭。</small>
+            <label>延迟删除接续文件<input id="retainHandoff" type="checkbox" role="switch" checked></label>
+            <label>保留时长（小时）<input id="handoffRetentionHours" type="number" min="1" max="720" value="24"></label>
+            <small>默认保留 24 小时，方便手动复制接续提示词。关闭后在新会话确认读取并回复后立即删除。</small>
             <label>附带最近工具和命令退出码<input id="includeTools" type="checkbox" role="switch" checked></label>
             <button type="button" id="reset-scope">恢复默认范围</button>
           </details>
@@ -264,14 +284,14 @@
         </div>
         <details>
           <summary>停止保护什么时候触发？</summary>
-          <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停网关会话的自动接续和审查。星驰检测到历史校验或账号限制时单独暂停。</p>
+          <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停 Pirten 守护的自动接续和审查。星驰检测到历史校验或账号限制时单独暂停。</p>
           <p>新会话再次因轮数、调用次数或输入上下文超限而中断时，仍会接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
           <p class="mac">Mac 接续前会确认原对话仍停在同一轮。原对话恢复、取消、出现权限或安全限制时跳过。</p>
-          <p>Magpie 记录所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
-          <p>星驰仅在 Codex 记录明确的会话轮数上限时触发。每次到限最多启动一次原生 <code>/compact</code>，确认成功后才发送继续任务的消息。若已有新消息或排队任务，优先交给用户处理。</p>
+          <p>Magpie 记录 Pirten 守护选中的供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
+          <p>星驰守护核对 Magpie 供应商和 Codex 失败轮次，仅在确认会话轮数到限时触发。每次到限最多启动一次原生 <code>/compact</code>，确认成功后才发送继续任务的消息。若已有新消息或排队任务，优先交给用户处理。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
@@ -279,7 +299,7 @@
           <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
           <p>子代理中断后，插件等父代理空闲，再把补派任务送到主会话或它的接续会话。多名子代理同时中断时会合并通知。</p>
-          <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。确认新对话已读取并接手后，星驰交接文件默认保留 24 小时，网关交接文件自动删除。</p>
+          <p>接续消息会以「接续」加原会话标题开头，连续接续会自动编号。交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。默认在新会话完整读取并收到回复后保留 24 小时，再自动删除。</p>
         </details>
       </section>
       <section id="review-panel" class="settings-panel idle-settings" role="tabpanel" aria-labelledby="review-tab" hidden>
@@ -287,8 +307,8 @@
           <span>空闲时自动审查提交</span>
           <input id="idleReview" type="checkbox" role="switch">
         </label>
-        <small>主会话空闲 30 分钟、子代理空闲 30 秒后开始检查。所有子代理都记录，只有勾选的供应商才会自动补审。审查消耗真实额度。</small>
-        <small>桌面主会话只通过现有连接补审。无法连接时跳过，避免后台占用会话。</small>
+        <small>主会话空闲 30 分钟、子代理空闲 30 秒后开始检查。所有子代理都记录，只有勾选的供应商才会自动补审。补审范围取自 Pirten 守护。审查消耗真实额度。</small>
+        <small>桌面会话空闲时可在后台补审。你回到 Codex 操作时，插件会停止后台补审，让出会话。</small>
         <small id="review-unavailable" hidden>暂时找不到 Codex，仅记录回复次数。</small>
         <div id="review-options">
           <label for="reviewRepo">审查仓库</label>
@@ -296,7 +316,7 @@
         </div>
         <details>
           <summary>空闲审查什么时候停止？</summary>
-          <p>每个子代理独立满足 2 次有效提问和 15 次助手回复。同一任务轮内的追问只计一次，另需工具定义和完整的工具往返。未达标时在后台继续补审，无需打开子代理窗口。</p>
+          <p>主会话和每个子代理分别满足 2 次有效提问和 15 次助手回复。随任务发送的 AGENTS.md 单独算 1 次，重复发送只算一次。另需工具定义和完整的工具往返。未达标时在后台补审。</p>
           <p>主会话和只缺工具记录的子代理在回复超过 90 次时停止补审。</p>
           <p>主会话和子代理可能共用调用次数。供应商确认累计调用达到上限后，插件会停止该会话在这家供应商的补审。</p>
           <p>无法直发时，主会话可收到一条让原子代理继续的转交消息。只有原子代理的成功回复计入该子代理。每轮最多分派 3 个审查。</p>
@@ -326,7 +346,7 @@
         </label>
         <details class="privacy-help">
           <summary>这五项分别处理什么？</summary>
-          <p>这五项只处理发给所选供应商的内容，本地文件和聊天记录保持原样。模型生成的内容默认原样回传，避免供应商的历史校验认为它被改过。会话进行中切换开关也会改变已发出的历史，建议在新会话里改。</p>
+          <p>这五项只处理发给 Pirten 守护所选供应商的内容，本地文件和聊天记录保持原样。模型生成的内容默认原样回传，避免供应商的历史校验认为它被改过。会话进行中切换开关也会改变已发出的历史，建议在新会话里改。</p>
           <p>北京时间 2026 年 12 月 31 日凌晨 1 点前创建的会话沿用旧版改写规则。</p>
           <dl>
             <dt>加强工具结果脱敏</dt>

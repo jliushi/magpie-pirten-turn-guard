@@ -1922,14 +1922,14 @@ class ResumeReplay(unittest.TestCase):
     def resume(self):
         return tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True)
 
-    def test_direct_handoff_only_opens_the_verified_successor_and_leaves_drafts_alone(self):
+    def test_xingchi_handoff_only_opens_the_verified_successor_and_leaves_drafts_alone(self):
         sid = SUCCESSOR[:-1] + '5'
         prompt = '【星驰 自动接续 ' + sid + '】离线回放'
         with TemporaryDirectory() as folder:
             root = Path(folder)
             saved = root / 'pirten-handoff' / sid / 'brief.json'
             saved.parent.mkdir(parents=True)
-            saved.write_text(json.dumps({'source':sid, 'directProvider':'xc'}), encoding='utf8')
+            saved.write_text(json.dumps({'source':sid, 'xingchiProvider':'xc'}), encoding='utf8')
             source = root / 'source.jsonl'
             source.touch()
             env = {'PIRTEN_GUARD_PROVIDER':'xc'}

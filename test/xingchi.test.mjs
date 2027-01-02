@@ -4,35 +4,33 @@ import {appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile} from 'nod
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import {createNativeGuard, expireDirectBriefs} from '../codex-watcher.mjs'
-import {cleanupReadBrief, digest, handoffFolder, readHandoff, selectedProviders, surfaceFile, turnKey} from '../handoff.mjs'
+import {createNativeGuard} from '../codex-watcher.mjs'
+import {cleanupReadBrief, digest, expireRetainedBriefs, handoffFolder, readHandoff, selectedProviders, surfaceFile, turnKey} from '../handoff.mjs'
 import {recoverPending, transfer, watchRuns} from '../launch.mjs'
-import {indexedFile, nativeFailure, readTail, terminalEvent} from '../native-failures.mjs'
+import {indexedFile, magpieUsage, nativeFailure, readTail, terminalEvent} from '../native-failures.mjs'
 import {readPluginOptions, savedSwitch} from '../pirten.hooks.mjs'
 import {onProvider} from '../privacy.middleware.mjs'
 import {isStopped, recordStop} from '../stop.mjs'
 import {successorFor} from '../successor.mjs'
-import {compactPrompt, directXingchi, xingchiFailure} from '../xingchi.mjs'
+import {xingchiProviders} from '../config.mjs'
+import {compactPrompt, xingchiFailure} from '../xingchi.mjs'
 import {compactXingchi, reconcileCompactions} from '../xingchi-compact.mjs'
 
 const source = '019a8888-1111-7000-8000-000000000001'
 const reader = '019a8888-1111-7000-8000-000000000002'
-const provider = 'custom_direct', model = 'gpt-5.4'
+const provider = 'xc', model = 'xc/gpt-5.4', modelProvider = 'magpie'
 const time = Date.parse('2026-12-31T12:00:00Z')
-const url = 'https://api.xingchiapi.com/v1'
-const config = (base_url = url, id = provider, wire_api = 'responses') => ({model_provider: id,
-  model_providers: {[id]: {base_url, wire_api}}})
 const message = '当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话。'
 const limit = {message: JSON.stringify({error:{type:'invalid_request_error', message}}), codex_error_info:'other'}
 const blocked = {message:'session history turn regression detected; history-rewriting proxies are not supported, please use /compact'}
-const context = {routes: new Set([provider]), providers: new Set(['pirten','p2','group','auto','xc']), since: time - 60000, now: time}
-const meta = {id:source, originator:'Codex Desktop', model_provider:provider, source:'vscode', thread_source:'user', model}
+const context = {routes: new Set([provider]), providers: new Set(['pirten','p2','group','auto']), since: time - 60000, now: time}
+const meta = {id:source, originator:'Codex Desktop', name:'整理工作区', model_provider:modelProvider, source:'vscode', thread_source:'user', model}
 const record = (type, payload, at = time) => JSON.stringify({type,payload,timestamp:new Date(at).toISOString()}) + '\n'
 const event = (type, data = {}, at) => record('event_msg', {type, ...data}, at)
 const input = text => record('response_item',{type:'message', role:'user', content:[{type:'input_text', text}]})
 const end = (error = limit, turn_id = 'failed', at) => event('task_complete', {turn_id,error}, at)
 const failure = (row = meta, text = end()) => nativeFailure(row,terminalEvent(text),context)
-const direct = failure()
+const xingchi = failure()
 const binaries = () => [['offline']]
 const forbidden = () => assert.fail('unexpected delivery')
 const json = async file => JSON.parse(await readFile(file,'utf8'))
@@ -43,6 +41,8 @@ test('Magpie is the only guard entry and both settings pages remain usable', asy
   assert.deepEqual(pkg.bin, {'codex-guard':'./bin/codex-guard'})
   assert.deepEqual(pkg.files.filter(name => name.startsWith('bin/')), ['bin/codex-guard'])
   assert.equal(pkg.magpie.options.xingchiEnabled, false)
+  assert.deepEqual(pkg.magpie.options.xingchiProviders, [])
+  assert.deepEqual(pkg.magpie.options.xingchiProviderSince, {})
   assert.equal(pkg.magpie.options.xingchiStrategy, 'compact')
   assert.equal(pkg.magpie.options.xingchiContinue, true)
   assert.equal(pkg.magpie.options.xingchiFallback, false)
@@ -71,27 +71,24 @@ async function fixture(t, row = meta, error = limit) {
   return {home,file,row:{...row,rollout_path:file},target:file.replace(source,reader),folder,data}
 }
 
-test('direct provider is a configured HTTPS Responses endpoint, independent of its display name', () => {
-  for (const address of [url,url+'/', 'https://xingchiapi.com/v1']) assert.ok(directXingchi(config(address),provider))
-  for (const address of ['http://api.xingchiapi.com/v1','http://127.0.0.1/v1',url+'?other=1',url+'#hash',url+'/responses',
-    'https://api.xingchiapi.com:999/v1','https://user@xingchiapi.com/v1','https://xingchiapi.com.invalid/v1',
-    'https://example.com/xingchiapi.com/v1','https://api.xingchiapi.com/a/../v1']) {
-    assert.equal(directXingchi(config(address),provider),false,address)
-  }
-  for (const name of ['magpie','openai','bad/path','']) assert.equal(directXingchi(config(url,name),name),false)
-  assert.equal(directXingchi(config(url,provider,'chat'),provider),false)
-  assert.equal(directXingchi(config(), 'xc'),false)
-  assert.deepEqual([...selectedProviders({providers:['xc','XingChi','XINGCHIAPI','pirten']})],['pirten'])
-  for (const [id,origin] of [['xc',''],['xingchi',''],['custom',url]]) {
+test('two Magpie selections support custom IDs and reserve Xingchi suppliers while paused', () => {
+  const settings = {providers:['p2', 'pirten', 'xc', 'my-xc'], xingchiProviders:['xc','my-xc','xc','invalid/path']}
+  assert.deepEqual([...selectedProviders(settings)], ['p2','pirten'])
+  assert.deepEqual([...xingchiProviders(settings)], ['xc','my-xc'])
+  assert.deepEqual([...selectedProviders({providers:['p2', 'xc']})], ['p2','xc'])
+  assert.deepEqual([...selectedProviders({provider:'legacy'})], ['legacy'])
+  assert.deepEqual([...xingchiProviders({xingchiEnabled:true})], [])
+  for (const id of ['xc', 'my-xc']) {
     const body = {input:[{type:'function_call_output',output:'pirten_ref:v1:abcdefghij'}]}
     const before = structuredClone(body)
-    onProvider(body,{protocol:'responses',agent:'codex',provider:{id,origin},options:{providers:[id],protectMagpie:true}})
+    onProvider(body,{protocol:'responses',agent:'codex',provider:{id},options:{...settings, protectMagpie:true}})
     assert.deepEqual(body,before)
   }
 })
 
 test('the explicit limit survives Codex JSON formatting, while a stripped 429 or a compact suggestion is inconclusive', () => {
   for (const error of [limit, message, message.replace('100','105'), {message:'xc: '+message},
+    {message:'unexpected status 400 Bad Request: '+message},
     {message:JSON.stringify({code:'session_turn_limit_exceeded'})},
     {message:'unexpected status 400 Bad Request: '+limit.message+', request id omitted'},
     {message, codexErrorInfo:{httpStatusCode:429}}]) assert.equal(xingchiFailure(error),'turn')
@@ -114,7 +111,7 @@ test('only the final failed event qualifies, including late bookkeeping but neve
   assert.equal(terminalEvent(event('task_complete',{error:limit})),undefined)
   const {home,row,file} = await fixture(t)
   await appendFile(file,note)
-  assert.equal((await readHandoff(home,file,direct)).turn.directProvider,provider)
+  assert.equal((await readHandoff(home,file,xingchi)).turn.xingchi.provider,provider)
   const root = path.join(home,'sessions')
   assert.equal(indexedFile(root,row),file)
   assert.equal(indexedFile(root,{...row,rollout_path:path.join(home,path.basename(file))}),undefined)
@@ -126,10 +123,10 @@ test('only the final failed event qualifies, including late bookkeeping but neve
 })
 
 test('native signals bind to a known provider, client, user turn and time', () => {
-  assert.ok(direct.direct && direct.provider===provider && direct.nativeError === digest(JSON.stringify(limit)))
+  assert.ok(xingchi.xingchi && xingchi.provider===provider && xingchi.nativeError === digest(JSON.stringify(limit)))
   assert.equal(failure(meta,end(blocked)).blocked,true)
-  for (const patch of [{model_provider:'magpie'},{model_provider:'unknown'},{source:'subagent'},
-    {thread_source:'subagent'},{originator:'unrecognized'},{model:'xc/example'}]) assert.equal(failure({...meta,...patch}),undefined)
+  for (const patch of [{model_provider:'xc'},{model_provider:'openai'},{model_provider:'unknown'},{source:'subagent'},
+    {thread_source:'subagent'},{originator:'unrecognized'},{model:'unselected/example'},{model:'gpt-5.4'}]) assert.equal(failure({...meta,...patch}),undefined)
   assert.equal(failure(meta,end(limit,'failed',time-61000)),undefined)
   assert.equal(failure(meta,end(limit,'failed',time+6000)),undefined)
   assert.equal(failure(meta,end({message:'权限不足',code:'session_turn_limit_exceeded'})),undefined)
@@ -139,29 +136,66 @@ test('native signals bind to a known provider, client, user turn and time', () =
   const request = failure(gateway,local)
   assert.equal(request.provider,'p2')
   assert.equal(request.trigger,'turn')
-  assert.equal(request.direct,undefined)
+  assert.equal(request.xingchi,undefined)
+  for (const body of [{status:400,error:{message:cause}}, {error:{message:cause,status_code:400}}]) {
+    assert.equal(failure(gateway,end({message:JSON.stringify(body),codex_error_info:'other'}))?.trigger,'turn')
+  }
+  for (const body of [{error:{message:cause}}, {status:403,error:{message:cause,status:400}}]) {
+    assert.equal(failure(gateway,end({message:JSON.stringify(body),codex_error_info:'other'})),undefined)
+  }
   for (const model of ['group/a','auto/a','xc/a','other/a','example']) assert.equal(failure({...gateway,model},local),undefined)
   for (const error of [{message:cause},{message:'HTTP 400'},{message:cause,status:429},limit]) assert.equal(failure(gateway,end(error)),undefined)
 })
 
+const stripped429 = {message:'exceeded retry limit, last status: 429',
+  codex_error_info:{response_too_many_failed_attempts:{http_status_code:429}}}
+const usageRow = {session:source, t:new Date(time-500).toISOString(), ms:500, agent:'codex', provider,
+  ep:'/backend-api/codex/responses', req:model, model:'gpt-5.4', status:429, upstream_status:429, err:message}
+
+test('only a matching Magpie failure identifies a built-in desktop route or supplies a missing limit reason', () => {
+  const desktop = {...meta,model_provider:'openai'}
+  const match = (patch, row = desktop, error = stripped429) => {
+    const usage = magpieUsage({...usageRow,...patch},context.since,time)
+    return nativeFailure(row,terminalEvent(end(error)),{...context,usageBySession:new Map([[source,usage]])})
+  }
+  const request = match({})
+  assert.equal(request.xingchi,true)
+  assert.equal(request.provider,provider)
+  assert.equal(request.trigger,'turn')
+  assert.doesNotMatch(JSON.stringify(request),/当前会话模型|exceeded retry limit/)
+  assert.equal(match({req:undefined})?.provider,provider)
+  assert.equal(match({}, {...desktop,model:'gpt-5.4'})?.provider,provider)
+  assert.equal(match({req:undefined}, {...desktop,model:'gpt-5.4'})?.provider,provider)
+  assert.equal(match({err:'too many requests',err_code:'session_turn_limit_exceeded'}).trigger,'turn')
+  for (const patch of [{provider:'p2'},{session:reader},{thread_id:reader},{native_session:reader},
+    {req:'group/demo'}, {req:'other/gpt-5.4'}, {req:'xc/another'}, {kind:'compact'}, {kind:'collab_spawn'},
+    {agent:'magpie'}, {ep:'/v1/models'}, {err:'ordinary rate limit'}, {err_type:'agent_canceled'},
+    {status:400,upstream_status:400}, {upstream_status:400}, {status:200,upstream_status:200},
+    {t:new Date(time-12_000).toISOString()}, {t:new Date(time+1).toISOString()}]) {
+    assert.equal(match(patch),undefined,JSON.stringify(patch))
+  }
+  assert.equal(match({},desktop,{message:'network disconnected'}),undefined)
+  assert.equal(match({}, {...desktop,model_provider:'xc'},limit),undefined)
+  assert.equal(match({err:'history turn regression'}).blocked,true)
+})
+
 // All queue operations use a temporary home. Only the simulated client below
 // can consume a queued user message. A model request from the guard would fail.
-function app({home,target}, route = () => config(), onQueued) {
+function app({home,target}, route = () => model, onQueued) {
   const calls = [], queue = []
   const open = async (_, env, work) => work({async call(method,params) {
     calls.push({method,params})
     switch (method) {
-      case 'config/read': return {config:route()}
-      case 'thread/read': return {thread:{id:source,cwd:home,modelProvider:provider,name:'整理工作区'}}
+      case 'thread/read': return {thread:{id:source,cwd:home,modelProvider,model:route(),name:'整理工作区'}}
       case 'thread/start':
       case 'thread/resume':
-        return {thread:{id:reader,source:'vscode',originator:'pirten_guard'}, model,modelProvider:provider,cwd:home,
+        return {thread:{id:reader,source:'vscode',originator:'pirten_guard'}, model,modelProvider,cwd:home,
           approvalPolicy:'on-request',activePermissionProfile:{id:':read-only'},sandbox:{type:'readOnly',networkAccess:false}}
       case 'thread/name/set':
         return writeFile(target,record('session_meta',{...meta,id:reader,originator:'pirten_guard',cwd:home}))
       case 'thread/settings/update':
         return appendFile(target,event('thread_settings_applied',{thread_id:reader,thread_settings:{model,
-          model_provider_id:provider,approval_policy:params.approvalPolicy}}))
+          model_provider_id:modelProvider,approval_policy:params.approvalPolicy}}))
       case 'thread/queue/list': return {data:queue}
       case 'thread/queue/add':
         queue.push({...params,id:'queued'})
@@ -176,12 +210,12 @@ function app({home,target}, route = () => config(), onQueued) {
     }
   }})
   const prepare = (dir, data, bin) => successorFor(dir,data,bin,open)
-  const go = (request = direct, desktop = forbidden) => transfer(home,{deliveryMode:'background',...request},forbidden,
+  const go = (request = xingchi, desktop = forbidden) => transfer(home,{deliveryMode:'background',...request},forbidden,
     prepare,desktop,async () => {},{binaries})
   return {calls,queue,go,open}
 }
 
-test('direct handoff queues one ordinary user prompt, verifies receipt and carries the original task across another limit', async t => {
+test('Xingchi handoff queues one ordinary user prompt, verifies receipt and carries the original task across another limit', async t => {
   const f = await fixture(t)
   const server = app(f)
   const {home,file,folder,target} = f
@@ -191,18 +225,19 @@ test('direct handoff queues one ordinary user prompt, verifies receipt and carri
     assert.ok(controls.claim())
     return 'desktop-not-opened'
   }
-  assert.equal(await server.go({...direct,deliveryMode:'auto'},open),'needs-open')
+  assert.equal(await server.go({...xingchi,deliveryMode:'auto'},open),'needs-open')
   assert.equal(await server.go(),'duplicate')
   assert.equal(server.queue.length,1)
   assert.equal(server.calls.some(c=>['thread/inject_items','turn/start','thread/compact/start'].includes(c.method)),false)
   const start = server.calls.find(c=>c.method==='thread/start').params
-  assert.equal(start.modelProvider,provider)
+  assert.equal(start.modelProvider,modelProvider)
+  assert.equal(start.model,model)
   assert.equal(start.allowProviderModelFallback,false)
   assert.equal(start.approvalPolicy,'on-request')
   assert.equal(start.sandbox,'read-only')
   assert.equal(server.calls.find(c=>c.method==='thread/name/set').params.name,'接续整理工作区')
   const prompt = server.queue[0].input[0].text
-  assert.ok(prompt.startsWith('【星驰 自动接续 '+source+'】'))
+  assert.ok(prompt.startsWith('接续整理工作区\n【星驰 自动接续 '+source+'】'))
   assert.ok(!prompt.includes('保留任务最初'))
   const saved = path.join(folder,'brief.json')
   const body = await readFile(saved,'utf8')
@@ -212,17 +247,17 @@ test('direct handoff queues one ordinary user prompt, verifies receipt and carri
   assert.deepEqual(await recoverPending(home,context.routes,0,true),[])
   await appendFile(target,event('task_started',{turn_id:'takeover'}) + record('turn_context',{turn_id:'takeover',model,cwd:home,
     approval_policy:'on-request',sandbox_policy:{type:'read-only'}}) + input(prompt))
-  const check = () => cleanupReadBrief(home,reader,{directProvider:provider})
+  const check = () => cleanupReadBrief(home,reader,{xingchiProvider:provider})
   assert.equal(await check(),'waiting')
   await appendFile(target,record('response_item',{type:'function_call_output',output:body}) +
     record('token_usage_record',{thread_id:reader,turn_id:'takeover'}))
-  assert.equal(await check(),'received')
-  assert.equal(await check(),'received')
+  assert.equal(await check(),'retained')
+  assert.equal(await check(),'retained')
   const receipt = await json(path.join(folder,'launch.lock'))
   assert.equal(receipt.readerTurn,'takeover')
-  await expireDirectBriefs(home,receipt.verifiedAt+23*3600_000)
+  await expireRetainedBriefs(home,receipt.verifiedAt+23*3600_000)
   assert.ok(existsSync(saved))
-  await expireDirectBriefs(home,receipt.verifiedAt+24*3600_000)
+  await expireRetainedBriefs(home,receipt.verifiedAt+24*3600_000)
   assert.ok(!existsSync(saved))
   const again = end(limit,'takeover')
   await appendFile(target,again)
@@ -234,11 +269,11 @@ test('direct handoff queues one ordinary user prompt, verifies receipt and carri
 
 test('no new work starts on a stale turn, route change, paused guard, or misattributed failure', async t => {
   const f = await fixture(t)
-  const server = app(f,()=>config('http://127.0.0.1/v1'))
+  const server = app(f,()=> 'another/gpt-5.4')
   assert.equal(await server.go(),'app-server-profile')
   assert.equal(server.calls.some(c=>c.method==='thread/start'),false)
   for (const patch of [{nativeError:digest('different')},{ended:time+1},{turn:'different'},{provider:'another'}]) {
-    assert.equal(await readHandoff(f.home,f.file,{...direct,...patch}),undefined)
+    assert.equal(await readHandoff(f.home,f.file,{...xingchi,...patch}),undefined)
   }
   await recordStop(f.home,{session:source,category:'rejected'},time,true)
   assert.equal(await server.go(),'continued')
@@ -246,18 +281,18 @@ test('no new work starts on a stale turn, route change, paused guard, or misattr
   assert.equal(await isStopped(f.home,0,true),true)
   assert.equal(await isStopped(f.home,time,true),false)
   await appendFile(f.file,event('task_started',{turn_id:'later'}))
-  assert.equal(await server.go({...direct,resumeAfterStop:time}),'continued')
+  assert.equal(await server.go({...xingchi,resumeAfterStop:time}),'continued')
   assert.equal(server.queue.length,0)
 })
 
-test('an unconsumed direct prompt is withdrawn if the source starts another turn or /compact', async t => {
+test('an unconsumed Xingchi prompt is withdrawn if the source starts another turn or /compact', async t => {
   const f = await fixture(t)
   const server = app(f)
   assert.equal(await server.go(),'needs-open')
   assert.equal(server.queue.length,1)
   await appendFile(f.file,event('task_started',{turn_id:'compact'}))
   const removed = []
-  const watch = direct => watchRuns(f.home,context.routes,{direct,now:()=>time+8000,binaries,
+  const watch = xingchi => watchRuns(f.home,context.routes,{xingchi,now:()=>time+8000,binaries,
     withdraw:async (_,__,thread,source) => { removed.push([thread,source]); return 1 }})
   assert.equal(await watch(false),false)
   assert.equal(await watch(true),true)
@@ -268,27 +303,27 @@ test('an unconsumed direct prompt is withdrawn if the source starts another turn
 test('a changed effective provider after preparation prevents queuing any input', async t => {
   const f = await fixture(t)
   let reads = 0
-  const server = app(f,()=>++reads > 2 ? config('http://127.0.0.1/v1') : config())
+  const server = app(f,()=>++reads > 2 ? 'pirten/gpt-5.4' : model)
   assert.equal(await server.go(),'app-server-profile')
   assert.equal(server.calls.filter(c=>c.method==='thread/start').length,1)
   assert.equal(server.calls.filter(c=>c.method==='thread/queue/add').length,0)
   assert.deepEqual(server.queue,[])
 })
 
-test('a Magpie host reload recovers an interrupted Xingchi delivery only through its direct queue', async t => {
+test('a Magpie host reload recovers an interrupted Xingchi delivery only through its Xingchi queue', async t => {
   const f = await fixture(t)
   const broken = async () => { throw new Error('app-server-closed') }
-  const failed = await transfer(f.home, direct, forbidden, broken, forbidden, async () => {}, {binaries})
+  const failed = await transfer(f.home, xingchi, forbidden, broken, forbidden, async () => {}, {binaries})
   assert.equal(failed,'app-server-failed')
   assert.deepEqual(await recoverPending(f.home,context.routes),[])
   const [pending] = await recoverPending(f.home,context.routes,0,true)
-  assert.equal(pending.direct,true)
-  assert.equal(pending.nativeError,direct.nativeError)
-  assert.equal(pending.turn,direct.turn)
+  assert.equal(pending.xingchi,true)
+  assert.equal(pending.nativeError,xingchi.nativeError)
+  assert.equal(pending.turn,xingchi.turn)
   const server = app(f)
   let delivery
-  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,xingchiStrategy:'handoff',deliveryMode:'background'}),
-    routes:()=>context.routes,index:async()=>[],now:()=>time+300000,
+  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,xingchiProviders:[provider],xingchiStrategy:'handoff',deliveryMode:'background'}),
+   index:async()=>[],now:()=>time+300000,
     deliver(_,request) { delivery = server.go(request); return delivery }})
   t.after(()=>guard.close())
   await guard.poll()
@@ -302,7 +337,7 @@ test('a late-indexed file is checked again at the deadline and a new turn cancel
   const f = await fixture(t)
   let now = time, first = true
   const found = []
-  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,xingchiStrategy:'handoff',xingchiSince:time-1,delaySeconds:3}),routes:()=>context.routes,
+  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,xingchiProviders:[provider],xingchiStrategy:'handoff',xingchiSince:time-1,delaySeconds:3}),
     index:async(_,__,ids)=>{
       if (!first && !ids.includes(source)) return []
       first = false
@@ -324,13 +359,13 @@ test('a late-indexed file is checked again at the deadline and a new turn cancel
 
 test('watcher honors enable time, delay and repeat polling, and pauses Xingchi independently on rejection', async t => {
   const f = await fixture(t)
-  let now = time, settings = {enabled:true,xingchiEnabled:false,xingchiStrategy:'handoff',providers:[],delaySeconds:3}
+  let now = time, settings = {enabled:true,xingchiEnabled:false,xingchiProviders:[provider],xingchiStrategy:'handoff',providers:[],delaySeconds:3}
   const deliveries = [], states = []
-  const guard = createNativeGuard(f.home,{options:()=>settings, routes:()=>context.routes, now:()=>now,
+  const guard = createNativeGuard(f.home,{options:()=>settings, now:()=>now,
     index:async()=>[f.row], status:s=>states.push(s), deliver:async (_,req)=>{ deliveries.push(req); return 'desktop' }})
   t.after(()=>guard.close())
   await guard.poll()
-  settings = {...settings,xingchiEnabled:true,xingchiSince:time}
+  settings = {...settings,xingchiEnabled:true,xingchiProviders:[provider],xingchiSince:time}
   now += 4000
   await guard.poll()
   assert.equal(deliveries.length,0)
@@ -356,12 +391,29 @@ test('watcher honors enable time, delay and repeat polling, and pauses Xingchi i
   assert.equal(deliveries.length,1)
 })
 
+test('an existing Magpie assignment stays active while a newly selected one skips its older failure', async t => {
+  const f = await fixture(t)
+  const settings = {providers:['pirten','p2'],xingchiEnabled:true,xingchiSince:time-1000,
+    xingchiProviders:[provider,'second'],xingchiStrategy:'handoff',xingchiProviderSince:{xc:time,second:time-500}}
+  const second = {...f.row,id:reader,model:'second/example',rollout_path:f.target}
+  await writeFile(f.target,f.data.replaceAll(source,reader).replaceAll(model,second.model))
+  const found = []
+  const guard = createNativeGuard(f.home,{options:()=>settings,now:()=>time+4000,
+    index:async()=>[f.row,second],gateway:forbidden,deliver:async(_,r)=>{found.push(r.provider);return 'desktop'}})
+  t.after(()=>guard.close())
+  await guard.poll()
+  assert.deepEqual(found,['second'])
+  await appendFile(f.file,end(limit,'fresh',time+10))
+  await guard.poll()
+  assert.deepEqual(found,['second',provider])
+})
+
 test('native Pirten fallback is independent of Xingchi and is disabled by the saved switch', async t => {
   const row = {...meta,model_provider:'magpie',model:'pirten/example'}
   const f = await fixture(t,row,{message:'HTTP 400: 本会话已达 130 轮上限，请新开会话继续'})
   const settings = {nativeFailures:false,providers:['pirten']}
   const found = []
-  const guard = createNativeGuard(f.home,{options:()=>settings, routes:forbidden, index:async()=>[f.row],
+  const guard = createNativeGuard(f.home,{options:()=>settings, index:async()=>[f.row],
     gateway:r=>found.push(r), deliver:forbidden, now:()=>time+4000})
   t.after(()=>guard.close())
   await guard.poll()
@@ -377,7 +429,7 @@ test('native Pirten fallback is independent of Xingchi and is disabled by the sa
 
 async function pluginSettings(f) {
   const file = path.join(f.home, 'plugins.json')
-  const options = {enabled:true, xingchiEnabled:true, xingchiStrategy:'handoff', xingchiSince:time-1000, providers:[], deliveryMode:'background'}
+  const options = {enabled:true, xingchiEnabled:true,xingchiProviders:[provider], xingchiStrategy:'handoff', xingchiSince:time-1000, providers:[], deliveryMode:'background'}
   const save = (entry = {}) => writeFile(file, JSON.stringify({plugins:entry ? [{spec:f.home,options,...entry}] : []}))
   await save()
   return {file, save, read:() => readPluginOptions(file, f.home)}
@@ -390,7 +442,7 @@ for (const [name, entry] of [['off', {off:true}], ['disabled', {disabled:true}],
     const states = [], jobs = []
     let reads = 0
     const guard = createNativeGuard(f.home, {
-      options:settings.read, routes:()=>context.routes, now:()=>time+4000,
+      options:settings.read, now:()=>time+4000,
       index:async()=>{reads++; return [f.row]}, status:value=>states.push(value),
       deliver:(_,job) => new Promise(resolve => {
         jobs.push(job)
@@ -426,7 +478,7 @@ test('disabling the Magpie plugin during queue submission withdraws the handoff 
     return ack.promise
   })
   let signal
-  const guard = createNativeGuard(f.home, {options:settings.read, routes:()=>context.routes, now:()=>time+5000,
+  const guard = createNativeGuard(f.home, {options:settings.read, now:()=>time+5000,
     binaries, open:server.open, index:async()=>[f.row], deliver:(_,job)=>{
       signal = job.signal
       return server.go(job)
@@ -454,7 +506,7 @@ test('Magpie settings changes withdraw only unconsumed Xingchi messages, even wi
     const server = app(f)
     const states = []
     let indexed = true
-    const guard = createNativeGuard(f.home, {options:settings.read, routes:()=>context.routes, now:()=>time+5000,
+    const guard = createNativeGuard(f.home, {options:settings.read, now:()=>time+5000,
       binaries, open:server.open, status:value=>states.push(value), index:async()=>indexed ? [] : undefined,
       gateway:forbidden, deliver:forbidden})
     t.after(()=>guard.close())
@@ -481,7 +533,7 @@ test('without a saved enable time a newly loaded Magpie plugin only accepts new 
   const f = await fixture(t)
   let now = time+1000
   const turns = []
-  const guard = createNativeGuard(f.home, {options:()=>({xingchiEnabled:true,xingchiStrategy:'handoff'}), routes:()=>context.routes,
+  const guard = createNativeGuard(f.home, {options:()=>({xingchiEnabled:true,xingchiProviders:[provider],xingchiStrategy:'handoff'}),
     now:()=>now, index:async()=>[f.row], deliver:async(_,job)=>{turns.push(job.turn); return 'desktop'}})
   t.after(()=>guard.close())
   await guard.poll()
@@ -501,11 +553,11 @@ async function compactApp(t, {cold = false, error, stalled, after, route, permis
     await mkdir(dir)
     await writeFile(path.join(dir, 'app-server-control.sock'), '')
   }
-  const settings = {xingchiEnabled:true, xingchiSince:time-1000, deliveryMode:'background'}
-  const calls = [], queue = [], phases = [], history = [{id:direct.turn,status:'failed',error:limit,items:[{type:'userMessage'}]}]
+  const settings = {xingchiEnabled:true,xingchiProviders:[provider], xingchiSince:time-1000, deliveryMode:'background'}
+  const calls = [], queue = [], phases = [], history = [{id:xingchi.turn,status:'failed',error:limit,items:[{type:'userMessage'}]}]
   const receipt = path.join(f.folder,'compact.json')
-  const task = {...direct,deliveryMode:'background',active:()=>settings.xingchiEnabled}
-  const thread = {id:source,cwd:f.home,modelProvider:provider,model,threadSource:'user'}
+  const task = {...xingchi,deliveryMode:'background',active:()=>settings.xingchiEnabled}
+  const thread = {id:source,cwd:f.home,modelProvider,model:route || model,threadSource:'user'}
   async function finish() {
     const turn_id = 'compact'
     const items = error ? [] : [{type:'contextCompaction'}]
@@ -520,7 +572,6 @@ async function compactApp(t, {cold = false, error, stalled, after, route, permis
     return work({async call(method,params) {
       calls.push({method,params,shared})
       switch (method) {
-        case 'config/read': return {config:route || config()}
         case 'thread/read': return {thread:{status:{type:loaded?'idle':'notLoaded'},canAcceptDirectInput:loaded,...thread}}
         case 'thread/turns/list': return {data:history.slice(0,params.limit)}
         case 'thread/queue/list': return {data:queue.slice()}
@@ -528,7 +579,7 @@ async function compactApp(t, {cold = false, error, stalled, after, route, permis
         case 'thread/queue/delete': queue.splice(queue.findIndex(item=>item.id===params.queuedSubmissionId),1); return {}
         case 'thread/resume':
           loaded = true
-          return {thread,model,modelProvider:provider,cwd:f.home,approvalPolicy:'on-request',
+          return {thread,model,modelProvider,cwd:f.home,approvalPolicy:'on-request',
             sandbox:{type:'readOnly',networkAccess:false},...permissions}
         case 'thread/compact/start':
           if (!stalled) await finish()
@@ -549,7 +600,7 @@ test('default Xingchi watcher dispatches one native compact and one same-thread 
   const {home,file,folder,row,data} = s.f
   assert.equal(await isStopped(home,0,true),false)
   const state = [], done = Promise.withResolvers()
-  const guard = createNativeGuard(home,{options:()=>s.settings, routes:()=>context.routes, now:()=>time+4000,
+  const guard = createNativeGuard(home,{options:()=>s.settings, now:()=>time+4000,
     index:async()=>[row], binaries,open:s.open,deliver:forbidden,status:value=>state.push(value),report:(_,result)=>done.resolve(result)})
   t.after(()=>guard.close())
   await guard.poll()
@@ -570,6 +621,35 @@ test('default Xingchi watcher dispatches one native compact and one same-thread 
   assert.equal(existsSync(path.join(folder,'brief.json')),false)
   assert.equal((await json(s.receipt)).continuationTurn,'continuation')
   assert.doesNotMatch(await readFile(s.receipt,'utf8'),/官方摘要|保留任务|invalid_request_error/)
+})
+
+test('late Magpie usage resolves a cached failure once, without a Pirten handoff', {timeout:5000}, async t => {
+  const s = await compactApp(t)
+  const {home,file,row,data} = s.f
+  const usage = path.join(home,'usage.jsonl')
+  await writeFile(file,data.replace(end(),end(stripped429)))
+  const reports = []
+  const done = Promise.withResolvers()
+  Object.assign(s.settings,{providers:['pirten','p2'],nativeFailures:false,xingchiProviderSince:{xc:time-1}})
+  const guard = createNativeGuard(home,{options:()=>s.settings,now:()=>time+4000,usage,
+    index:async()=>[row], binaries,open:s.open,gateway:forbidden,deliver:forbidden,
+    report:(_,value)=>{reports.push(value);done.resolve(value)}})
+  t.after(()=>guard.close())
+  await guard.poll()
+  await writeFile(usage,JSON.stringify({...usageRow,provider:'p2'})+'\n')
+  await guard.poll()
+  const saved = JSON.stringify(usageRow)
+  await appendFile(usage,saved.slice(0,-1))
+  await guard.poll()
+  assert.equal(reports.length,0)
+  assert.equal(s.calls.length,0)
+  await appendFile(usage,saved.slice(-1)+'\n')
+  await guard.poll()
+  assert.equal(await done.promise,'compact-resumed')
+  await guard.poll()
+  assert.deepEqual(reports,['compact-resumed'])
+  assert.equal(s.count('thread/compact/start'),1)
+  assert.equal(s.count('turn/start'),1)
 })
 
 test('concurrent hosts, repeated events and a failed automated continuation cannot request another compact', async t => {
@@ -604,10 +684,10 @@ test('native compression alone is selectable and an RPC acknowledgement alone ne
 test('a crashed Magpie owner can finish a verified compaction, without reissuing it', {timeout:5000}, async t => {
   const s = await compactApp(t)
   await mkdir(s.f.folder,{recursive:true})
-  await writeFile(path.join(s.f.folder,'compact.lock'), JSON.stringify({...direct,at:time+1,pid:0,state:'compacting',surface:'desktop'}))
+  await writeFile(path.join(s.f.folder,'compact.lock'), JSON.stringify({...xingchi,at:time+1,pid:0,state:'compacting',surface:'desktop'}))
   await s.finish()
   const done = Promise.withResolvers()
-  const guard = createNativeGuard(s.f.home,{options:()=>s.settings, routes:()=>context.routes, now:()=>time+4000,
+  const guard = createNativeGuard(s.f.home,{options:()=>s.settings, now:()=>time+4000,
     index:async()=>[],binaries,open:s.open,deliver:forbidden,report:(_,value)=>done.resolve(value)})
   t.after(()=>guard.close())
   await guard.poll()
@@ -652,12 +732,13 @@ test('manual progress, user queues, permission changes and stop switches win at 
   const permission = await compactApp(t,{cold:true,permissions:{approvalPolicy:'never'}})
   assert.equal(await permission.go(),'compact-settings')
   assert.equal(permission.count('thread/compact/start'),0)
-  const mismatch = await compactApp(t,{route:config('http://127.0.0.1/v1')})
+  const mismatch = await compactApp(t,{route:'pirten/gpt-5.4'})
   mismatch.settings.xingchiFallback = true
   assert.equal(await mismatch.go(),'compact-settings')
   assert.equal(mismatch.count('thread/compact/start'),0)
   for (const after of [({settings})=>{settings.xingchiEnabled=false}, ({queue})=>queue.push({id:'user'}),
-      ({thread})=>{thread.modelProvider='magpie'}, ({history})=>{history[0].items=[{type:'userMessage'}]},
+      ({thread})=>{thread.modelProvider='openai'}, ({thread})=>{thread.model='pirten/gpt-5.4'},
+      ({settings})=>{settings.xingchiProviders=[]}, ({history})=>{history[0].items=[{type:'userMessage'}]},
       ({f})=>appendFile(f.file,input('用户发来了新要求'))]) {
     const s = await compactApp(t,{after})
     assert.equal(await s.go(),'continued')

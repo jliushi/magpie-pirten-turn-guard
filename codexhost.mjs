@@ -101,7 +101,7 @@ export async function stoppedHostBranch(home,result,ended,run=runHost) {
     if (refs.nextCursor || refs.threads?.length!==1) return
     const entry=refs.threads[0],reader=entry.threadId
     if (!sessionId.test(reader) || reader===source || entry.cwd!==cwd || entry.harnessId!=='codex' ||
-        entry.status!=='completed' || entry.title!==handoffTitle(cwd,source) || entry.refs?.length!==1 || entry.refs[0]!==ref) return
+        entry.status!=='completed' || entry.title!==(prior.handoffTitle || handoffTitle(cwd,source)) || entry.refs?.length!==1 || entry.refs[0]!==ref) return
     const snapshot=await hostBranchTurn(home,reader,cwd,turn.model)
     if (!snapshot) return
     const key=digest(JSON.stringify([source,turn.turn_id,result.sourceDigest,owner,digest(body),reader,snapshot]))
@@ -181,7 +181,7 @@ export async function launchCodexHost(turn, brief, saved, options, run = runHost
     ...(group?.role ? ['--role',group.role] : []),
     ...(turn.effort ? ['--thinking', turn.effort] : []),
     '--ref', 'codex://threads/' + source, '--request-id', 'pirten-' + source, '--watch', 'false',
-    '--task-name', handoffTitle(cwd,source),
+    '--task-name', brief.handoffTitle || handoffTitle(cwd,source),
     '--task', options.askBranch && !group ? branchPrompt : message]
   if (!await options.current()) return 'session-changed'
   if (!resume && !options.claimTab()) return 'duplicate'

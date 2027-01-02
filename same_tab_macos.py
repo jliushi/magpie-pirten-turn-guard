@@ -1990,12 +1990,14 @@ def main(saved, model, prompt, question=None, command=()):
     sid = saved.parent.name
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
-    if not prompt.startswith("【Pirten 自动接续 " + sid + "】") or any(c in prompt for c in "\r\n\x00"):
+    if any(c in prompt for c in "\r\n\x00"):
         return BUSY
     if question is not None and question != "查询当前git分支":
         return BUSY
     brief = json.loads(saved.read_text(encoding="utf-8"))
-    if brief["source"] != sid:
+    title = brief.get("handoffTitle")
+    prefix = (title + " " if title else "") + "【Pirten 自动接续 " + sid + "】"
+    if brief["source"] != sid or not prompt.startswith(prefix):
         return BUSY
     home = saved.parents[2]
     locks = home / "thread-writer-locks"

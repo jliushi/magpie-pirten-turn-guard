@@ -4,9 +4,9 @@ import path from 'node:path'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import * as zlib from 'node:zlib'
-import { configuredPrompt, findRollout, promptFor, readHandoff, surfaceFile } from '../handoff.mjs'
+import { briefPrompt, cleanupReadBrief, configuredPrompt, expireRetainedBriefs, findRollout, handoffFolder, handoffTag, promptFor, readHandoff, surfaceFile, turnKey } from '../handoff.mjs'
 import { transfer } from '../launch.mjs'
-import { continuation, defaultChildPrompt, defaultPrompt, renderTemplate } from '../config.mjs'
+import { continuation, defaultChildPrompt, defaultPrompt, handoffRetentionHours, renderTemplate } from '../config.mjs'
 import { handoffStarted, successorFor } from '../successor.mjs'
 
 // No Codex process, desktop app, console or network is used here.
@@ -463,6 +463,9 @@ test('editor, package and runtime agree on defaults including literal backslashe
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
   const html = await readFile(new URL('../page/index.html', import.meta.url), 'utf8')
   assert.deepEqual(continuation(manifest.magpie.options), continuation())
+  assert.equal(manifest.magpie.options.imagesAsPaths, false)
+  assert.equal(manifest.magpie.options.handoffRetentionHours, 24)
+  assert.deepEqual([undefined, 0, 1, 48, 999].map(hours => handoffRetentionHours({handoffRetentionHours: hours})), [24, 0, 1, 48, 720])
   assert.ok(html.includes('>' + defaultPrompt + '</textarea>'))
   assert.ok(html.includes('>' + defaultChildPrompt + '</textarea>'))
   assert.equal(continuation({handoffPrompt:'   '}).prompt, defaultPrompt)
@@ -498,6 +501,117 @@ test('configurable summary size keeps only the chosen requirements, progress, pa
   assert.equal(single.brief.progress[0].text, '进度')
   assert.deepEqual(single.brief.files, ['pay.java'])
 })
+
+test('image path conversion is opt-in and keeps the queued handoff text-only', async t => {
+  const root = await home(t)
+  const file = rollout(root, id)
+  const image = 'data:image/png;base64,AQID'
+  await save(file, [meta(root, id), started('turn'), contextOf(root, 'turn'), settings(root, id),
+    said('请看这张图', undefined, [image]), completed('turn', limit)])
+  assert.equal(continuation().imagesAsPaths, false)
+  const result = await readHandoff(root, file, request(id, {preferences: continuation({imagesAsPaths: true})}))
+  assert.equal(result.turn.attachments, undefined)
+  await result.saveImages(handoffFolder(root, id))
+  assert.equal(result.brief.imageFiles.length, 1)
+  assert.match(result.brief.user[0].text, /图片已保存为本地文件/)
+  assert.match(result.brief.user[0].text, new RegExp(result.brief.imageFiles[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.deepEqual([...await readFile(result.brief.imageFiles[0])], [1, 2, 3])
+  assert.equal(JSON.stringify(result.brief).includes('base64'), false)
+  const peer = codex(root)
+  await mkdir(path.join(root, 'pirten-handoff', result.brief.source), {recursive: true})
+  await successorFor(root, {turn: result.turn, brief: result.brief, surface: result.surface,
+    prompt: briefPrompt(result.brief, 'brief.json')}, ['codex'], peer.open)
+  assert.equal(peer.queue[0].input.length, 1)
+  assert.equal(peer.queue[0].input[0].type, 'text')
+  assert.equal(peer.sent('thread/name/set').name, result.brief.handoffTitle)
+})
+
+test('handoff titles use the source title and increment across a continuation chain', async t => {
+  const root = await home(t)
+  const file = rollout(root, id)
+  await save(file, [meta(root, id), started('turn'), contextOf(root, 'turn'), settings(root, id),
+    event('thread_name_updated', {thread_id: id, name: '支付结算 · 订单'}), said('修复问题'), completed('turn', limit)])
+  const first = await readHandoff(root, file, request())
+  assert.equal(first.brief.handoffTitle, '接续支付结算 · 订单')
+  assert.match(briefPrompt(first.brief, 'brief.json'), /^接续支付结算 · 订单\n/)
+  await mkdir(path.join(root, 'pirten-handoff', id), {recursive: true})
+  await writeFile(path.join(root, 'pirten-handoff', id, 'brief.json'), JSON.stringify(first.brief))
+  await mkdir(path.dirname(surfaceFile(root, next)), {recursive: true})
+  await writeFile(surfaceFile(root, next), JSON.stringify({surface: 'desktop', source: id}))
+  const nextFile = rollout(root, next)
+  await save(nextFile, [meta(root, next, {originator: 'pirten_guard'}), started('turn'), contextOf(root, 'turn'),
+    settings(root, next), said(briefPrompt(first.brief, 'brief.json')), completed('turn', limit)])
+  const second = await readHandoff(root, nextFile, request(next))
+  assert.equal(second.brief.handoffTitle, '接续2支付结算 · 订单')
+  const third = uuid(3)
+  await mkdir(handoffFolder(root, next), {recursive: true})
+  await writeFile(path.join(handoffFolder(root, next), 'brief.json'), JSON.stringify(second.brief))
+  await writeFile(surfaceFile(root, third), JSON.stringify({surface: 'desktop', source: next}))
+  const prompt = briefPrompt(second.brief, 'brief.json')
+  await save(rollout(root, third), [meta(root, third, {originator: 'pirten_guard'}), started('turn'), contextOf(root, 'turn'),
+    settings(root, third), said(prompt), completed('turn', limit)])
+  const chain = await readHandoff(root, rollout(root, third), request(third))
+  assert.equal(chain.brief.handoffTitle, '接续3支付结算 · 订单')
+  assert.match(briefPrompt(chain.brief, 'brief.json'), /^接续3支付结算 · 订单\n【Pirten 自动接续 /)
+})
+
+test('the latest indexed name works without a title event, including emoji, custom text and single-line terminals', async t => {
+  const root = await home(t)
+  const file = await source(root)
+  const title = '开发/测试 ' + '💡'.repeat(64)
+  await save(path.join(root, 'session_index.jsonl'), [
+    {id, thread_name:'之前的标题'}, {id:next, thread_name:'无关会话'}, {id, thread_name:title}])
+  const {brief} = await readHandoff(root, file, request())
+  assert.equal(brief.handoffTitle, '接续' + title)
+  const prompt = briefPrompt({...brief, customPrompt:'读取{brief}继续'}, 'abc.json')
+  assert.equal(prompt, '接续' + title + '\n【Pirten 自动接续 ' + id + '】读取abc.json继续')
+  assert.equal(prompt.match(handoffTag)?.[1], id)
+  assert.equal(prompt.replace('\n', ' ').match(handoffTag)?.[1], id)
+  assert.equal(promptFor(id, 'abc.json').match(handoffTag)?.[1], id)
+})
+
+test('manual reuse of a keyed brief keeps the title and independent image copies across automatic cleanup', async t => {
+  const root = await home(t)
+  const file = rollout(root, id)
+  const preferences = continuation({imagesAsPaths:true})
+  await save(file, [meta(root, id, {title:'检查图片'}), started('turn'), contextOf(root, 'turn'), settings(root, id),
+    said('原始提问', undefined, ['data:image/png;base64,AQID']), completed('turn', limit)])
+  const {brief, saveImages} = await readHandoff(root, file, request(id, {preferences}))
+  const key = await turnKey(root, id, 'turn')
+  const folder = handoffFolder(root, id, key)
+  await assert.rejects(readFile(path.join(folder, 'brief.json')), {code:'ENOENT'})
+  await saveImages(folder)
+  const saved = path.join(folder, 'brief.json')
+  const body = JSON.stringify(brief, null, 2)
+  await writeFile(saved, body)
+  await writeFile(path.join(folder, 'launch.lock'), '123')
+  await mkdir(path.dirname(surfaceFile(root, next)), {recursive:true})
+  await writeFile(surfaceFile(root, next), JSON.stringify({surface:'desktop', source:id, key}))
+  const receiving = thread => [meta(root, thread, thread === next ? {originator:'pirten_guard'} : {}),
+    started('turn'), contextOf(root, 'turn'), settings(root, thread), said(briefPrompt(brief, saved)),
+    record('response_item', {type:'function_call_output', output:body}),
+    record('token_usage_record', {thread_id:thread, turn_id:'turn'}), said('继续检查'), completed('turn', limit)]
+  await save(rollout(root, next), receiving(next))
+  assert.equal(await cleanupReadBrief(root, next, undefined, undefined, undefined, +time), 'retained')
+  const manual = uuid(4)
+  await save(rollout(root, manual), receiving(manual))
+  const copy = await readHandoff(root, rollout(root, manual), request(manual, {preferences}))
+  assert.equal(copy.brief.handoffTitle, '接续2检查图片')
+  assert.equal(copy.brief.user.length, 2)
+  await copy.saveImages(handoffFolder(root, manual))
+  const image = copy.brief.imageFiles[0]
+  assert.notEqual(image, brief.imageFiles[0])
+  assert.ok(copy.brief.user[0].text.includes(image))
+  assert.ok(!copy.brief.user[0].text.includes(brief.imageFiles[0]))
+  assert.equal(await expireRetainedBriefs(root, +time + 86_399_999), 0)
+  assert.equal(await readFile(saved, 'utf8'), body)
+  assert.equal(await expireRetainedBriefs(root, +time + 86_400_000), 1)
+  await assert.rejects(readFile(saved), {code:'ENOENT'})
+  await assert.rejects(readFile(brief.imageFiles[0]), {code:'ENOENT'})
+  assert.deepEqual([...await readFile(image)], [1,2,3])
+  assert.equal(JSON.parse(await readFile(path.join(folder, 'launch.lock'))).reader, next)
+})
+
 
 test('pictures of the kept messages go with the handoff, capped, and on to the next one', async t => {
   const root = await home(t)

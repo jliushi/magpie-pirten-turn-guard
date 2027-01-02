@@ -1,10 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { assignReview, directReview, indexResponse, reviewScanner, summarize } from '../review.mjs'
+import { gzipSync } from 'node:zlib'
+import { assignReview, deliver, directReview, finishReviews, indexResponse, responseIndex, reviewScanner, summarize } from '../review.mjs'
+import { scanLog, usageArchives } from '../logs.mjs'
 
 const uuid = n => '01a22222-aaaa-7000-8000-' + String(n).padStart(12, '0')
 const root = uuid(1), id = uuid(2), turn = uuid(3)
@@ -45,6 +47,182 @@ async function repo(t) {
   return home
 }
 
+test('live review index matches full replay across appends, conflicts, partial writes and rotation', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'review-log-'))
+  t.after(() => rm(dir, {recursive:true, force:true}))
+  const file = path.join(dir, 'usage.jsonl'), cache = {keepOpen: true}
+  t.after(() => cache.reader?.close())
+  async function check() {
+    const expected = new Map(), limits = new Set()
+    for (const name of [...await usageArchives(file), file]) {
+      await scanLog(name, row => indexResponse(expected, row, limits))
+    }
+    const actual = await responseIndex(file, cache)
+    assert.deepEqual(actual, expected)
+    assert.deepEqual(cache.exhausted, limits)
+    return actual
+  }
+  await writeFile(file, '\0' + lines([usage(1)]))
+  const first = await check()
+  const limit = {...usage(2), status:400, upstream_status:400, err:'本会话累计调用已达 140 次上限'}
+  const tail = Buffer.from(lines([{...usage(4), note:'中文'}]))
+  await appendFile(file, lines([limit, usage(3), {...usage(3), session:id}]))
+  await appendFile(file, tail.subarray(0,-4))
+  assert.equal(await check(), first)
+  assert.equal(first.get('reply-3'), null)
+  assert.equal(cache.exhausted.size, 1)
+  assert.equal(first.has('reply-4'), false)
+  await appendFile(file, tail.subarray(-4))
+  await appendFile(file, lines([{...usage(1), req:'pirten/other'}]))
+  assert.equal(await check(), first)
+  assert.equal(first.get('reply-1'), null)
+  await writeFile(file, lines(Array.from({length:10}, (_,i) => usage(i+10))))
+  await check()
+  assert.equal(cache.exhausted.size, 0)
+  await writeFile(file, lines([usage(8)]))
+  await check()
+  const archive = path.join(dir, 'usage-archive')
+  await mkdir(archive)
+  await rename(file, path.join(archive, 'usage-1.jsonl'))
+  await writeFile(file, lines([{...usage(8), session:id}, usage(9)]))
+  assert.equal((await check()).get('reply-8'), null)
+  await rm(file)
+  assert.deepEqual([...(await responseIndex(file, cache)).keys()], ['reply-8'])
+})
+
+test('a truncated archive cannot contribute partial replies or a session limit to idle review', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'review-truncated-'))
+  t.after(() => rm(dir, {recursive:true, force:true}))
+  const file = path.join(dir,'usage.jsonl'), archive = path.join(dir,'usage-archive')
+  await mkdir(archive)
+  await writeFile(file,lines([usage(1)]))
+  const refusal = {...usage(3),status:400,upstream_status:400,err:'本会话累计调用已达 140 次上限'}
+  const bytes = gzipSync(lines([usage(2),refusal,{note:'z'.repeat(65536)}]))
+  const name = path.join(archive,'usage-1.jsonl.gz')
+  await writeFile(name,bytes.subarray(0,-4))
+  const cache = {}
+  assert.deepEqual([...(await responseIndex(file,cache)).keys()],['reply-1'])
+  assert.equal(cache.exhausted.size,0)
+  await writeFile(name,bytes)
+  assert.deepEqual([...(await responseIndex(file,cache)).keys()].sort(),['reply-1','reply-2'])
+  assert.equal(cache.exhausted.size,1)
+})
+
+test('the archive inventory is reusable only after missing files return and tracking is saved', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'review-archive-'))
+  t.after(() => rm(home, {recursive:true, force:true}))
+  const folder = path.join(home,'archived_sessions')
+  await mkdir(folder)
+  const file = path.join(folder,'rollout-test-'+id+'.jsonl'), log = path.join(home,'usage.jsonl')
+  const tracking = path.join(home,'pirten-handoff','subagents.json')
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  await writeFile(log,lines([usage(1),usage(2)]))
+  let updated = time, visits = 0
+  const lookup = async (_home,_since,_children,archive) => {
+    archive.seen = id + ':' + updated
+    if (archive.seen === archive.complete) return []
+    visits++
+    return [{id,rollout_path:file,archived:1,updated_at_ms:updated,thread_source:'subagent',source:JSON.stringify(source)}]
+  }
+  const scan = reviewScanner(home,log,{lookup,send:async () => assert.fail('archived child')})
+  async function check(active = true) {
+    await scan({reviewSince:1,providers:['pirten']},[['offline']],()=>active)
+    return JSON.parse(await readFile(tracking,'utf8')).threads[id]
+  }
+  assert.equal((await check()).review,'missing')
+  await writeFile(file,lines(events))
+  assert.equal((await check(false)).review,'missing')
+  assert.equal((await check()).review,'archived')
+  assert.equal((await check()).byProvider.pirten.replies,2)
+  assert.equal(visits,3)
+  updated++
+  assert.equal((await check()).updatedAt,updated)
+  assert.equal(visits,4)
+})
+
+test('a failed child waits for late usage, then skips unchanged history until the next turn', async t => {
+  const home = await mkdtemp(path.join(os.tmpdir(), 'review-failed-'))
+  t.after(() => rm(home, {recursive:true, force:true}))
+  const folder = path.join(home,'sessions')
+  await mkdir(folder)
+  const file = path.join(folder, 'rollout-test-' + id + '.jsonl'), log = path.join(home,'usage.jsonl')
+  const tracking = path.join(home,'pirten-handoff','subagents.json')
+  const lookup = async () => [{id, rollout_path:file, updated_at_ms:time, thread_source:'subagent', source:JSON.stringify(source)}]
+  const cache = {}
+  const scan = reviewScanner(home,log,{lookup,cache})
+  const check = async () => {
+    await scan({reviewSince:1,providers:['pirten']},[],()=>true)
+    return JSON.parse(await readFile(tracking,'utf8')).threads[id]
+  }
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  // A newly opened child can have metadata before its first task.
+  await writeFile(file,lines([events[0]]))
+  assert.equal((await check()).review,'waiting')
+  const failed = structuredClone(events)
+  failed.at(-1).payload.error = {message:'HTTP 400'}
+  await writeFile(file,lines(failed))
+  await writeFile(log,lines([usage(1)]))
+  assert.equal((await check()).unmatchedReplies,1)
+  await appendFile(log,lines([usage(2)]))
+  const complete = await check()
+  assert.equal(complete.review,'error')
+  assert.equal(complete.byProvider.pirten.replies,2)
+  const cursor = cache.cursor
+  await appendFile(log,lines([usage(3)]))
+  assert.deepEqual(await check(),complete)
+  assert.equal(cache.cursor,cursor)
+  // The file can grow before the thread index gets a new timestamp.
+  await appendFile(file,lines([...events.slice(1,4),token(3),events.at(-1)]).replaceAll(turn,uuid(11)))
+  const next = await check()
+  assert.equal(next.review,'due')
+  assert.equal(next.byProvider.pirten.replies,3)
+})
+
+test('a root waiting for its last response can defer earlier arrivals until that response is available', async () => {
+  const main = [event('session_meta',{id:root,source:'cli',originator:'codex-tui',model_provider:'magpie'}),
+    ...events.slice(1,4), ...[1,2,3].map(i => event('token_usage_record',{...token(i).payload,thread_id:root})),
+    events.at(-1)]
+  const map = new Map(), dependencies = {}
+  indexResponse(map,{...usage(1),kind:undefined})
+  assert.equal(await summarize(main,root,map,{},undefined,dependencies),undefined)
+  assert.deepEqual(dependencies,{finalResponse:'reply-3'})
+  indexResponse(map,{...usage(2),kind:undefined})
+  assert.equal(await summarize(main,root,map),undefined)
+  indexResponse(map,{...usage(3),kind:undefined})
+  const target = await summarize(main,root,map)
+  assert.equal(target.replies,3)
+  assert.equal(target.turn,turn)
+  const child = {}
+  await summarize(events,id,new Map(),{},undefined,child)
+  assert.deepEqual([...child.replies.keys()],['reply-1','reply-2'])
+})
+
+test('a late root response must match the actual selected provider before idle review', async t => {
+  const home = await repo(t), folder = path.join(home,'sessions')
+  await mkdir(folder)
+  const file = path.join(folder,'rollout-test-'+root+'.jsonl'), log = path.join(home,'usage.jsonl')
+  const main = [event('session_meta',{id:root,source:'cli',originator:'codex-tui',model_provider:'magpie'}),
+    ...events.slice(1,4),event('token_usage_record',{...token(1).payload,thread_id:root}),events.at(-1)]
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  await writeFile(log,'')
+  await writeFile(file,lines(main))
+  await utimes(file,new Date(time),new Date(time))
+  const lookup = async () => [{id:root,rollout_path:file,updated_at_ms:time,thread_source:'user'}]
+  const sent = []
+  const scan = reviewScanner(home,log,{lookup,send:async (_home,_commands,target) => {
+    sent.push(target.provider)
+    return 'submitted'
+  }})
+  const check = () => scan({reviewSince:1,reviewRepo:home,providers:['pirten']},[['offline']],()=>true)
+  await check()
+  await appendFile(log,lines([{...usage(1),kind:undefined,provider:'myag'}]))
+  await check()
+  assert.deepEqual(sent,[])
+  await writeFile(log,lines([{...usage(1),kind:undefined}]))
+  await check()
+  assert.deepEqual(sent,['pirten'])
+})
+
 test('Windows review counts a desktop openai child only with matched Magpie responses', async () => {
   const history = structuredClone(events)
   const meta = history[0].payload
@@ -80,7 +258,7 @@ test('native review counts only correlated responses and a complete tool round t
   assert.equal((await summarize(v2, id, index())).direct, false)
 })
 
-test('desktop idle reviews never take the writer from a closed window, including handoffs and unknown successors', async t => {
+test('desktop reviews require an activity guard and unknown successors still need an owner', async t => {
   const home = await repo(t)
   const folder = path.join(home, 'sessions'), links = path.join(home, 'pirten-handoff', 'successors')
   await mkdir(folder)
@@ -105,12 +283,19 @@ test('desktop idle reviews never take the writer from a closed window, including
     const target = await summarize(history, root, map, {}, home)
     assert.equal(target.replies, 83)
     assert.equal(target.questions, 1)
+    const unknown = originator === 'pirten_guard' && !surface
+    assert.equal(target.desktop, !unknown && surface !== 'cli')
     let calls = 0
-    const send = async () => { calls++; return 'submitted' }
+    const send = async (...args) => {
+      calls++
+      if (surface === 'cli') return 'submitted'
+      return deliver(...args, {availability:async () => () => false, open:unexpected})
+    }
     await reviewScanner(home, log, {lookup,send})({reviewSince:1,reviewRepo:home,providers:['pirten']},[['offline']],()=>true)
-    assert.equal(calls, surface === 'cli' ? 1 : 0, originator + '/' + surface)
+    assert.equal(calls, unknown ? 0 : 1, originator + '/' + surface)
     if (surface === 'cli') continue
-    assert.equal(await directReview({call:unexpected},false,target,file,'review',unexpected),'owner-required')
+    assert.equal(await directReview({call:unexpected},false,target,file,'review',unexpected),
+      unknown ? 'owner-required' : 'desktop-busy')
     const methods = []
     const proxy = {call: async method => {
       methods.push(method)
@@ -122,6 +307,102 @@ test('desktop idle reviews never take the writer from a closed window, including
     assert.deepEqual(methods, ['thread/queue/list','thread/read'])
   }
   assert.deepEqual(await readdir(path.join(home,'pirten-handoff','reviews')), [])
+})
+
+test('an idle desktop retries after 30 seconds, submits once and yields its own turn when the user returns', async t => {
+  const home = await repo(t)
+  const folder = path.join(home, 'sessions'), ledger = path.join(home, 'pirten-handoff', 'reviews')
+  await mkdir(folder)
+  const file = path.join(folder, 'rollout-test-' + root + '.jsonl'), log = path.join(home, 'usage.jsonl')
+  const fake = path.join(home, 'local.mjs'), calls = path.join(home, 'calls')
+  const next = uuid(6)
+  const replies = Array.from({length:83}, (_,i) => ({...usage(i+1), kind:undefined}))
+  await writeFile(path.join(home, 'state_5.sqlite'), '')
+  await writeFile(log, lines(replies))
+  await writeFile(file, lines([event('session_meta',{id:root, originator:'Codex Desktop', source:'vscode', model_provider:'magpie'}),
+    ...events.slice(1,4), ...replies.map((_,i) => event('token_usage_record', {...token(i+1).payload,thread_id:root})),
+    events.at(-1)]))
+  await utimes(file, new Date(time), new Date(time))
+  await writeFile(fake, `
+    import {createInterface} from 'node:readline'
+    import {appendFileSync} from 'node:fs'
+    const {file,calls,root,model,turn,next} = JSON.parse(process.argv[2])
+    const send = message => console.log(JSON.stringify(message))
+    const thread = {id:root, sessionId:root, model, modelProvider:'magpie', status:{type:'idle'}, canAcceptDirectInput:true}
+    let latest = turn
+    createInterface({input:process.stdin}).on('line', line => {
+      const {method,id,params} = JSON.parse(line)
+      appendFileSync(calls, JSON.stringify({method,params})+'\\n')
+      if (!id) return
+      let result = {}
+      if (method === 'thread/queue/list') result = {data:[]}
+      if (method === 'thread/resume' || method === 'thread/read') result = {thread}
+      if (method === 'thread/turns/list') result = {data:[{id:latest,status:latest === turn ? 'completed':'interrupted'}]}
+      if (method === 'turn/start') {
+        latest = next
+        appendFileSync(file,JSON.stringify({type:'turn_context',payload:{turn_id:next,model,approval_policy:'never',
+          sandbox_policy:{type:'read-only'}}})+'\\n')
+        result = {turn:{id:next}}
+        send({method:'turn/started',params:{threadId:root,...result}})
+      }
+      if (method === 'turn/interrupt') send({method:'turn/completed',params:{threadId:root,turn:{id:next}}})
+      send({id,result})
+    })
+  `)
+  let clock = Date.now(), free = false
+  const lookup = async () => [{id:root, rollout_path:file, updated_at_ms:time, thread_source:'user'}]
+  const scan = reviewScanner(home, log, {lookup, now:()=>clock,
+    send:(...args)=>deliver(...args, {availability:async () => () => free})})
+  const run = () => scan({reviewSince:1,reviewRepo:home,providers:['pirten']},
+    [[process.execPath, fake, JSON.stringify({file,calls,root,model,turn,next})]],()=>true)
+  await run()
+  assert.deepEqual(await readdir(ledger), [])
+  free = true
+  clock += 30_000
+  await run()
+  free = false
+  await finishReviews()
+  const history = (await readFile(calls, 'utf8')).trim().split('\n').map(JSON.parse)
+  const params = method => history.filter(x=>x.method===method).map(x=>x.params)
+  assert.equal(params('thread/resume').length, 1)
+  assert.equal(params('thread/queue/list').length, 2)
+  assert.equal(params('turn/start').length, 1)
+  assert.deepEqual(params('turn/start')[0].sandboxPolicy, {type:'readOnly', networkAccess:false})
+  assert.deepEqual(params('turn/interrupt'), [{threadId:root,turnId:next}])
+  assert.deepEqual(params('thread/settings/update'), [{threadId:root,approvalPolicy:'on-request',permissions:':workspace'}])
+  assert.equal((await readdir(ledger)).length, 2)
+})
+
+test('a new writer or user queue between preflight and submission wins without consuming a review', async t => {
+  const home = await repo(t)
+  const ledger = path.join(home,'reviews')
+  await mkdir(ledger)
+  const target = {...await summarize(events, id, index()), desktop:true, parent:undefined, thread:root}
+  const thread = {id:root, sessionId:root, modelProvider:'magpie', model, status:{type:'idle'}, canAcceptDirectInput:true}
+  for (const scenario of ['changed','queued','active','claim']) {
+    const calls = []
+    let free = true
+    const open = async (_command,_env,work) => work({close:async()=>{}, call:async method=>{
+      calls.push(method)
+      if (method === 'thread/queue/list') {
+        if (calls.length > 1 && scenario === 'active') free = false
+        return {data:calls.length > 1 && scenario === 'queued' ? [{}] : []}
+      }
+      if (method === 'thread/resume') return {thread}
+      if (method === 'thread/turns/list') return {data:[{id:turn,status:'completed'}]}
+      assert.fail(method)
+    }})
+    let checks = 0
+    const status = await assignReview(target, home, ledger, () => {
+      if (scenario === 'claim' && ++checks === 2) free = false
+      return true
+    }, (...args) =>
+      deliver(home,[['fake']],target,'',...args,()=>scenario !== 'changed',{open,availability:async()=>()=>free}))
+    assert.equal(status, scenario === 'queued' ? 'queued-pending' : 'desktop-busy')
+    if (scenario === 'changed') assert.ok(!calls.includes('thread/resume'))
+    assert.ok(!calls.includes('turn/start'))
+    assert.deepEqual(await readdir(ledger), [])
+  }
 })
 
 test('review receipts are shared across workers, released on cancellation and retained after an ambiguous send', async t => {
@@ -201,6 +482,69 @@ test('after two child turns the tool-only shortfall reserves ten replies for ' +
     const state = JSON.parse(await readFile(path.join(home,'pirten-handoff','subagents.json'),'utf8'))
     assert.equal(state.threads[id].review, status)
   }
+})
+
+const rules = event('response_item', {type:'message', role:'user',
+  content:[{type:'input_text', text:'# AGENTS.md instructions for C:/work\n<INSTRUCTIONS>\nproject rules\n</INSTRUCTIONS>'}]})
+
+test('AGENTS.md and a completed task with 15 replies stop child review without sending', async t => {
+  const home = await repo(t), folder = path.join(home,'sessions')
+  await mkdir(folder)
+  const file = path.join(folder,'rollout-test-'+id+'.jsonl'), log = path.join(home,'usage.jsonl')
+  await writeFile(path.join(home,'state_5.sqlite'),'')
+  await writeFile(log, lines(Array.from({length:15},(_,i)=>usage(i+1))))
+  const history = [...events.slice(0,3),rules,rules,...events.slice(3,-1),
+    ...Array.from({length:13},(_,i)=>token(i+3)),events.at(-1)]
+  await writeFile(file,lines(history))
+  await utimes(file,new Date(time),new Date(time))
+  const lookup = async () => [{id,rollout_path:file,updated_at_ms:time,thread_source:'subagent',source:JSON.stringify(source)}]
+  let sends = 0
+  const scan = reviewScanner(home,log,{lookup,send:async () => { sends++; return 'submitted' }})
+  await scan({reviewSince:1,reviewRepo:home,providers:['pirten']},[['offline']],()=>true)
+  const state = JSON.parse(await readFile(path.join(home,'pirten-handoff','subagents.json'),'utf8')).threads[id]
+  assert.deepEqual([sends,state.review,state.localQuestions,state.localReplies],[0,'complete',2,15])
+  assert.deepEqual(state.byProvider.pirten,{questions:2,replies:15,missingQuestions:0,missingReplies:0,tools:true,pair:true})
+  assert.doesNotMatch(JSON.stringify(state), /project rules/)
+})
+
+test('AGENTS.md counts once alongside a real task in the root and v2, never from a prior parent turn', async () => {
+  const main = [event('session_meta',{id:root,source:'cli',originator:'codex-tui',model_provider:'magpie'}),
+    ...events.slice(1,3),rules,events[3],event('token_usage_record',{...token(1).payload,thread_id:root}),events.at(-1)]
+  assert.equal((await summarize(main,root,index())).questions,2)
+  const child = structuredClone(events)
+  child[0].payload.multi_agent_version = 'v2'
+  child[0].payload.source.subagent.thread_spawn.agent_path = '/root/worker'
+  child[3] = event('response_item',{type:'agent_message',recipient:'/root/worker',
+    content:[{type:'input_text',text:'Message Type: NEW_TASK\n'},{type:'encrypted_content'}]})
+  child.splice(1,0,...main)
+  assert.equal((await summarize(child,id,index())).questions,1)
+  child.splice(-6,0,event('response_item',{type:'message',role:'user',content:'# AGENTS.md instructions\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>'}))
+  const record = {}
+  assert.equal((await summarize(child,id,index(),record)).questions,2)
+  assert.equal(record.byProvider.pirten.missingQuestions,0)
+  child.at(-1).payload.error = {message:'failed'}
+  const failed = {}
+  assert.equal(await summarize(child,id,index(),failed),undefined)
+  assert.equal(failed.byProvider.pirten.questions,0)
+})
+
+test('AGENTS.md is provider-specific and ordinary mentions, tools and duplicate headers cannot replace a task', async () => {
+  const map = index()
+  const history = [...events.slice(0,3),rules,rules,...events.slice(4)]
+  assert.equal((await summarize(history,id,map)).questions,1)
+  const mention = event('response_item',{type:'message',role:'user',content:'请阅读 AGENTS.md 后审查代码'})
+  const tool = event('response_item',{type:'function_call_output',call_id:'x',output:rules.payload.content[0].text})
+  assert.equal((await summarize([...events.slice(0,3),mention,tool,...events.slice(4)],id,map)).questions,1)
+  const more = JSON.parse(JSON.stringify([...events.slice(1,3),rules,events[3],token(3),events.at(-1)]).replaceAll(turn,uuid(8)))
+  indexResponse(map,usage(3))
+  assert.equal((await summarize([...history,...more],id,map)).questions,2)
+  const rerouted = new Map()
+  indexResponse(rerouted,usage(1))
+  indexResponse(rerouted,{...usage(2),provider:'other'})
+  const observation = {}
+  await summarize([...events.slice(0,3),rules,...events.slice(3)],id,rerouted,observation)
+  assert.equal(observation.byProvider.pirten.questions,2)
+  assert.equal(observation.byProvider.other.questions,0)
 })
 
 test('one child turn with follow-ups is one question even after 130 matched successes', async () => {

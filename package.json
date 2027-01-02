@@ -1,10 +1,11 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.18.2-xingchi.3",
+  "version": "1.18.2-xingchi.4",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · Magpie 插件，支持 Pirten 失败接续和星驰原会话自动压缩。",
+  "main": "./worker-tools.mjs",
+  "description": "Pirten百轮守护 · 在 Magpie 中分别选择 Pirten 接续和星驰原生压缩的供应商。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -29,7 +30,12 @@
     "xingchi-desktop.ps1",
     "native-failures.mjs",
     "xingchi.mjs",
+    "worker-tools.mjs",
+    "workers.mjs",
+    "worker-session.mjs",
+    "worker-gateway.mjs",
     "privacy.middleware.mjs",
+    "images.mjs",
     "handoff.mjs",
     "launch.mjs",
     "codexhost.mjs",
@@ -74,8 +80,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 单会话上限 100 轮 / 100 次调用 / 250K 单次输入。支持 Codex 原生失败补接和星驰到限后原生压缩。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT session limits are 100 replies / 100 calls / 250K input tokens per request. Optional native Codex compaction for Xingchi."
+      "zh": "从 Magpie 分别选择供应商。Pirten 到限后新会话接续，星驰默认原会话压缩并继续。Pirten GPT 用量按 100 轮 / 100 次调用 / 250K 单次输入估算。",
+      "en": "Choose Magpie providers for Pirten handoff and native Codex compaction for Xingchi. Pirten GPT usage estimates use 100 replies / 100 calls / 250K input tokens per request."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -86,12 +92,13 @@
       "enabled": true,
       "nativeFailures": true,
       "xingchiEnabled": false,
+      "xingchiProviders": [],
+      "xingchiProviderSince": {},
       "xingchiStrategy": "compact",
       "xingchiContinue": true,
       "xingchiFallback": false,
       "xingchiSince": 0,
       "xingchiResumeAfter": 0,
-      "handoffRetentionHours": 24,
       "providers": [
         "pirten"
       ],
@@ -119,6 +126,8 @@
       "archiveClosedBelay": false,
       "belayIdleMinutes": 0,
       "continueSubagents": false,
+      "workerRoot": "",
+      "workerWrite": false,
       "deliveryMode": "auto",
       "historyViewer": false,
       "targets": [
@@ -144,6 +153,8 @@
       "progressMessages": 12,
       "fileCount": 80,
       "imageCount": 6,
+      "imagesAsPaths": false,
+      "handoffRetentionHours": 24,
       "includeTools": true
     },
     "page": {

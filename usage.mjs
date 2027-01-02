@@ -72,9 +72,21 @@ async function readBlock(handle, start, end) {
   return bytes
 }
 
+async function visitRows(bytes, visit, {parse = JSON.parse, strict = false} = {}) {
+  for (const line of bytes.toString('utf8').split('\n')) {
+    if (!line.trim()) continue
+    let row
+    try { row = parse(line) } catch (error) {
+      if (strict) throw error
+      continue
+    }
+    if (row && typeof row === 'object') await visit(row)
+  }
+}
+
 // Only complete lines advance the cursor. This also works when a restart or
 // a chunk boundary falls inside a multi-byte character.
-async function scan(handle, start, size, visit) {
+async function scan(handle, start, size, visit, options) {
   let offset = start
   let fragment = Buffer.alloc(0)
   for (let pos = start; pos < size; pos += blockSize) {
@@ -82,12 +94,7 @@ async function scan(handle, start, size, visit) {
     const bytes = fragment.length ? Buffer.concat([fragment, chunk]) : chunk
     const end = bytes.lastIndexOf(10) + 1
     fragment = bytes.subarray(end)
-    for (const line of bytes.subarray(0, end).toString('utf8').split('\n')) {
-      if (!line.trim()) continue
-      let row
-      try { row = JSON.parse(line) } catch { continue }
-      if (row && typeof row === 'object') await visit(row)
-    }
+    await visitRows(bytes.subarray(0, end), visit, options)
     offset += end
   }
   return offset
@@ -164,24 +171,44 @@ async function signature(handle, offset) {
   return digestOf(bytes)
 }
 
-// 设置页独立读取用量。绝不推进自动接续的游标，也不从历史回放请求。
-export async function readMeterRows(file, cursor, reset, visit) {
-  const handle=await open(file,'r')
+// Settings may start near EOF. Review counts need the entire log. Worker
+// counts start at the job's original position, even after a process restart.
+export async function readMeterRows(file, cursor, reset, visit,
+    {maxBytes = 32 * 1024 * 1024, from, parse, reader, strict} = {}) {
+  const handle = reader || await open(file, 'r')
   try {
-    const {size,ino,dev}=await handle.stat()
-    let pos=cursor?.offset
-    if (cursor?.ino!==ino || cursor.dev!==dev || pos>size || cursor.digest!==await signature(handle,pos)) {
+    const {size, ino, dev, mtimeMs} = await handle.stat()
+    let pos = cursor?.offset
+    let valid = cursor?.ino === ino && cursor.dev === dev && pos <= size &&
+      (size > cursor.size || (size === cursor.size && cursor.mtimeMs === mtimeMs))
+    // The normal tick fits in one read, including both cursor boundaries.
+    if (valid && size - pos <= blockSize) {
+      const start = Math.max(0, pos - 256)
+      const bytes = await readBlock(handle, start, size)
+      const split = pos - start
+      const digest = end => end ? digestOf(bytes.subarray(Math.max(0, end - 256), end)) : ''
+      if (cursor.digest === digest(split)) {
+        const end = split + bytes.subarray(split).lastIndexOf(10) + 1
+        if (strict && start + end !== size) throw new Error('incomplete-record')
+        await visitRows(bytes.subarray(split, end), visit, {parse, strict})
+        return {ino, dev, size, mtimeMs, offset:start + end, digest:digest(end)}
+      }
+      valid = false
+    }
+    if (!valid || cursor.digest !== await signature(handle, pos)) {
       reset()
-      pos=Math.max(0,size-32*1024*1024)
-      if (pos) {
-        const line=(await readBlock(handle,pos,Math.min(pos+blockSize,size))).indexOf(10)
-        if (line<0) throw Error('meter-line')
-        pos+=line+1
+      pos = Math.max(0, size - maxBytes)
+      if (from) pos = from.ino === ino && from.size <= size ? from.size : 0
+      else if (pos) {
+        const line = (await readBlock(handle, pos, Math.min(pos + blockSize, size))).indexOf(10)
+        if (line < 0) throw Error('meter-line')
+        pos += line + 1
       }
     }
-    const offset=await scan(handle,pos,size,visit)
-    return {ino,dev,offset,digest:await signature(handle,offset)}
-  } finally { await handle.close() }
+    const offset = await scan(handle, pos, size, visit, {parse, strict})
+    if (strict && offset !== size) throw new Error('incomplete-record')
+    return {ino, dev, size, mtimeMs, offset, digest:await signature(handle, offset)}
+  } finally { if (!reader) await handle.close() }
 }
 
 async function recoverRotation(file, prior, visit) {

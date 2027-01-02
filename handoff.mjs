@@ -1,13 +1,14 @@
 import { createReadStream, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
-import { lstat, open as openFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, open as openFile, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
 import * as zlib from 'node:zlib'
-import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
-import { compactPrompt, nativeStatus, xingchiAlias, xingchiFailure } from './xingchi.mjs'
+import { expireInputImages, isImagePath, saveImage } from './images.mjs'
+import { continuation, defaultHandoffRetentionHours, defaultPrompt, providerIds, renderTemplate, xingchiProviders } from './config.mjs'
+import { compactPrompt, nativeStatus, xingchiFailure, xingchiLimit, xingchiRoute } from './xingchi.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // 用量面板独立估算。接续只核对上游拦截和对应的失败轮次。
@@ -35,7 +36,7 @@ const contextLimit = /(?:输入)?上下文(?:已接近|已达到或接近|已达
 const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\s*/.source + handoffAdvice.source, 'i')
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 export const matchesMacLimit = text => callLimitError.test(text) || contextLimitError.test(text)
-export const handoffTag = /^【(?:Pirten|星驰) 自动接续 ([0-9a-f-]+)】/
+export const handoffTag = /^(?:接续[^\r\n]{1,86}(?:\r?\n| ))?【(?:Pirten|星驰) 自动接续 ([0-9a-f-]+)】/u
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
 // The message asking a root agent to replace a rejected subagent.
@@ -60,9 +61,9 @@ export function isLocalCodexUsage(row, target, desktop = false) {
     (!row.native_session || row.native_session === row.session)
 }
 
-export function isCli(meta, id, provider = 'magpie') {
+export function isCli(meta, id) {
   return meta?.id === id && meta.source === 'cli' && ['codex-tui', 'codex_cli_rs'].includes(meta.originator) &&
-    meta.model_provider === provider && (!meta.thread_source || meta.thread_source === 'user')
+    meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
 }
 
 // Desktop can route its built-in OpenAI provider through Magpie. The actual
@@ -75,12 +76,12 @@ export function supportedModelProvider(meta) {
 
 // The window a thread belongs to. 'successor' marks a thread this plugin
 // prepared; its recorded surface says which window opens it.
-export function sessionSurface(meta, id, mac = false, directProvider) {
+export function sessionSurface(meta, id, mac = false) {
   if (meta?.id !== id || (meta.thread_source && meta.thread_source !== 'user')) return
-  if (!directProvider && mac && meta.source === 'vscode' && meta.originator === 'orca_desktop' && !meta.forked_from_id &&
+  if (mac && meta.source === 'vscode' && meta.originator === 'orca_desktop' && !meta.forked_from_id &&
       ['openai', 'magpie'].includes(meta.model_provider)) return 'orca'
-  if (directProvider ? meta.model_provider !== directProvider : !supportedModelProvider(meta)) return
-  if (isCli(meta, id, directProvider)) return 'cli'
+  if (!supportedModelProvider(meta)) return
+  if (isCli(meta, id)) return 'cli'
   if (meta.source === 'exec' && meta.originator === 'codex_exec') return 'exec'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
@@ -90,8 +91,8 @@ export function sessionSurface(meta, id, mac = false, directProvider) {
 export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
-export async function threadSurface(home, meta, id, mac = false, directProvider) {
-  const surface = sessionSurface(meta, id, mac, directProvider)
+export async function threadSurface(home, meta, id, mac = false, xingchiProvider) {
+  const surface = sessionSurface(meta, id, mac)
   if (surface !== 'successor') return surface
   // A fork keeps the originator of the thread it came from, so it opens in the
   // window recorded for that thread.
@@ -99,7 +100,7 @@ export async function threadSurface(home, meta, id, mac = false, directProvider)
   for (let hop = 0; hop < 8; hop++) {
     try {
       const saved = JSON.parse(await readFile(surfaceFile(home, thread), 'utf8'))
-      if (directProvider && (saved.directProvider !== directProvider || !sessionId.test(saved.source) || saved.source === thread)) return
+      if (xingchiProvider && (saved.xingchiProvider !== xingchiProvider || !sessionId.test(saved.source) || saved.source === thread)) return
       if (mac && (!sessionId.test(saved.source) || saved.source === thread)) return
       if (!mac && meta.model_provider === 'openai' && saved.surface !== 'desktop') return
       if (['cli', 'shared', 'desktop', 'exec'].includes(saved.surface)) return saved.surface
@@ -130,7 +131,10 @@ function matchesSession(meta, id, target) {
 
 export function selectedProviders(options) {
   const ids = Array.isArray(options?.providers) ? options.providers : [options?.provider ?? 'pirten']
-  return new Set(ids.filter(id => typeof id === 'string' && /^[a-z0-9][\w.-]*$/i.test(id) && !xingchiAlias(id)))
+  // A paused Xingchi assignment stays reserved. Old or manually edited settings may overlap.
+  const pirten = providerIds(ids)
+  for (const id of xingchiProviders(options)) pirten.delete(id)
+  return pirten
 }
 
 export function isModelRoute(model) {
@@ -155,7 +159,7 @@ export const isLimitError = text => Boolean(limitType(text))
 // identifies the HTTP status, a single supplier, and a known limit.
 export function nativeGatewayLimit(error, model, provider) {
   if (!isModelRoute(model) || provider !== model.split('/')[0] || /^(?:group|auto)$/i.test(provider) ||
-      xingchiAlias(provider) || nativeStatus(error) !== 400) return
+      nativeStatus(error) !== 400) return
   const text = typeof error === 'string' ? error : error?.message
   if (!unsafeFailure(text)) return limitType(text)
 }
@@ -207,8 +211,11 @@ export function candidate(row, now, provider, target, desktop = false, options =
     ...(compact ? { kind: 'compact' } : {}) }
 }
 
-async function entries(folder) {
-  try { return await readdir(folder) } catch (error) {
+async function entries(folder, versions) {
+  try {
+    if (versions) versions.set(folder, await stat(folder))
+    return await readdir(folder)
+  } catch (error) {
     if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return []
     throw error
   }
@@ -216,18 +223,18 @@ async function entries(folder) {
 
 // Codex CLI uses the local date at thread creation, also encoded in its UUIDv7.
 // sessions/YYYY/MM/DD folders from the day before that, in case the time zone moved.
-async function* dayFolders(home, id) {
+async function* dayFolders(home, id, versions) {
   const made = new Date(parseInt(id.replaceAll('-', '').slice(0, 12), 16) - 86_400_000)
   const [y, m, d] = [made.getFullYear(), made.getMonth() + 1, made.getDate()].map(n => String(n).padStart(2, '0'))
   const root = path.join(home, 'sessions')
-  for (const year of await entries(root)) {
+  for (const year of await entries(root, versions)) {
     if (year < y) continue
-    for (const month of await entries(path.join(root, year))) {
+    for (const month of await entries(path.join(root, year), versions)) {
       if (year + month < y + m) continue
-      for (const day of await entries(path.join(root, year, month))) {
+      for (const day of await entries(path.join(root, year, month), versions)) {
         if (year + month + day < y + m + d) continue
         const folder = path.join(root, year, month, day)
-        yield [folder, await entries(folder)]
+        yield [folder, await entries(folder, versions)]
       }
     }
   }
@@ -235,10 +242,10 @@ async function* dayFolders(home, id) {
 
 // A thread's current record. A rewind or revert continues the same thread in
 // rollout-<time>-<thread>_<branch>.jsonl, dated when it happened.
-export async function findRollout(home, id, target) {
+export async function findRollout(home, id, target, versions) {
   if (!sessionId.test(id)) return
   let original, branch, newest = ''
-  for await (const [folder, names] of dayFolders(home, id)) {
+  for await (const [folder, names] of dayFolders(home, id, versions)) {
     for (const name of names) {
       if (!name.startsWith('rollout-') || !name.endsWith('.jsonl')) continue
       const stem = name.slice(0, -6)
@@ -270,7 +277,7 @@ async function findBase(home, ref) {
 }
 
 // The lines of a record, or of its first `end` bytes.
-async function* linesOf(segment, hash) {
+export async function* linesOf(segment, hash) {
   if (segment.text) return yield* segment.text
   if (segment.file.endsWith('.zst')) {
     const decompress = zlib.zstdDecompressSync || globalThis.Bun?.zstdDecompressSync
@@ -311,7 +318,7 @@ async function baseSegment(file, end) {
 // session_meta.history_base names the record holding them and how much of it.
 // Returns the parts oldest first and the thread's own file last, or nothing
 // when a part cannot be read.
-async function historyChain(home, file) {
+export async function historyChain(home, file) {
   const chain = [{file}], seen = new Set()
   let base
   try { base = (await sessionMeta(chain[0]))?.history_base } catch (error) {
@@ -448,6 +455,98 @@ function withinCaps(images, count) {
   return images.filter(image => kept.has(image))
 }
 
+const imageNote = '[图片已保存为本地文件]\n'
+
+// Each brief owns its copies. Expiring a parent cannot break a newer brief.
+async function localImageFiles(home, folder, kept, pictures, selected, carried, count) {
+  const directory = path.resolve(folder, 'images')
+  const paths = new Map()
+  const files = new Set()
+  for (const image of selected) {
+    const file = saveImage(directory, image.url)
+    if (file) {
+      paths.set(image.url, file)
+      files.add(file)
+    }
+  }
+  const batch = carried.map(image => paths.get(image.url)).filter(Boolean)
+  for (const item of kept) {
+    const previous = Array.isArray(item.imagePaths) ? item.imagePaths : []
+    if (previous.length) {
+      const old = imageNote + previous.join('\n')
+      if (item.text.endsWith(old)) item.text = item.text.slice(0, -old.length).trimEnd()
+      delete item.imagePaths
+    }
+    const attached = new Set((pictures.get(item) || []).map(image => paths.get(image.url)).filter(Boolean))
+    // Earlier versions forwarded a single batch without per-message metadata.
+    if (item.images && !pictures.has(item) && batch.length) {
+      for (const file of batch.splice(0)) attached.add(file)
+    }
+    for (const image of previous) {
+      if (!isImagePath(home, image)) continue
+      const file = path.join(directory, path.basename(image))
+      if (!files.has(file)) {
+        if (files.size >= count) continue
+        try {
+          if (!(await lstat(image)).isFile()) continue
+          await mkdir(directory, {recursive: true, mode: 0o700})
+          if (!samePath(image, file)) await copyFile(image, file)
+        } catch (error) {
+          if (error.code === 'ENOENT') continue
+          throw error
+        }
+        files.add(file)
+      }
+      attached.add(file)
+    }
+    if (attached.size) {
+      item.imagePaths = [...attached]
+      item.text = (item.text ? item.text + '\n' : '') + imageNote + item.imagePaths.join('\n')
+    }
+  }
+  return [...files]
+}
+
+function cleanThreadTitle(value) {
+  if (typeof value !== 'string') return
+  const title = value.replace(/[\u0000-\u001f\u007f\s]+/gu, ' ').trim()
+  return title ? Array.from(title).slice(0, 70).join('') : undefined
+}
+
+// Desktop often stores the name only in Codex's title index. The last row for
+// a thread wins, including a rename made after the first answer.
+export async function indexedTitle(home, id) {
+  const index = path.join(home, 'session_index.jsonl')
+  let title
+  if (existsSync(index)) {
+    try {
+      const lines = createInterface({input: createReadStream(index), crlfDelay: Infinity})
+      for await (const line of lines) {
+        if (!line.includes(id)) continue
+        try {
+          const entry = JSON.parse(line)
+          if (entry.id === id) title = cleanThreadTitle(entry.thread_name)
+        } catch { /* The final line can still be in flight. */ }
+      }
+    } catch { /* An index rewrite can briefly hide it. */ }
+  }
+  if (title) return title
+  const file = path.join(home, 'state_5.sqlite')
+  if (!existsSync(file)) return
+  try {
+    const {Database} = await import('bun:sqlite')
+    const db = new Database(file, {readonly: true})
+    try { return cleanThreadTitle(db.query('SELECT title FROM threads WHERE id=?').get(id)?.title) }
+    finally { db.close() }
+  } catch { /* The title is optional on clients without a local index. */ }
+}
+
+export function continuationName(title, count = 1) {
+  const base = cleanThreadTitle(title) || '原会话'
+  const number = Number.isSafeInteger(count) && count > 1 ? String(count) : ''
+  return '接续' + number + base
+}
+
 function clip(text, max) {
   if (text.length <= max) return text
   // Never cut a surrogate pair in half.
@@ -537,20 +636,86 @@ export async function turnKey(home, source, turn) {
   return digest(turn).slice(0, 24)
 }
 
-async function readerFolder(home, source, reader) {
+async function readerFolder(home, source, reader, prompt) {
   try {
     const link = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
     if (link.key !== undefined && link.source !== source) throw new Error('bad-handoff')
     return handoffFolder(home, source, link.key)
   } catch (error) {
     if (error.code !== 'ENOENT') throw error
+    // A manually copied prompt has no successor link. Only follow a snapshot
+    // under this source's own directory, without taking over its receipt.
+    if (prompt) {
+      const prefix = handoffFolder(home, source) + '.'
+      const start = prompt.indexOf(prefix)
+      if (start >= 0) {
+        const key = prompt.slice(start + prefix.length, start + prefix.length + 24)
+        if (/^[a-f0-9]{24}$/.test(key)) {
+          const folder = handoffFolder(home, source, key)
+          if (prompt.includes(path.join(folder, 'brief.json'))) return folder
+        }
+      }
+    }
     return handoffFolder(home, source)
   }
 }
 
-async function previousBrief(home, id, cwds, reader, recorded) {
+const retentionFileName = 'brief.retention.json'
+const handoffFolderName = /^[a-f0-9-]{36}(?:\.[a-f0-9]{24})?$/i
+
+export async function removeBrief(home, folder, brief) {
+  const directory = path.join(folder, 'images')
+  if (Array.isArray(brief.imageFiles) && (await lstat(directory).catch(() => null))?.isDirectory()) {
+    for (const file of brief.imageFiles) {
+      if (isImagePath(home, file) && samePath(path.dirname(file), directory)) await rm(file, {force: true})
+    }
+  }
+  await rm(path.join(folder, 'brief.json'), {force: true})
+  await rm(path.join(folder, retentionFileName), {force: true})
+}
+
+async function expireBrief(home, folder, now) {
+  const marker = path.join(folder, retentionFileName)
+  const saved = path.join(folder, 'brief.json')
+  const retention = JSON.parse(await readFile(marker, 'utf8'))
+  if (!Number.isFinite(retention?.deleteAt) || retention.deleteAt > now) return false
+  if (!(await lstat(saved)).isFile()) return false
+  const body = (await readFile(saved, 'utf8')).trim()
+  if (retention.digest !== digest(body)) return false
+  const brief = JSON.parse(body)
+  if (brief.source !== path.basename(folder).split('.')[0]) return false
+  await removeBrief(home, folder, brief)
+  return true
+}
+
+export async function expireRetainedBriefs(home, now = Date.now()) {
+  const root = path.join(home, 'pirten-handoff')
+  let entries
+  try {
+    if (!(await lstat(root)).isDirectory()) return 0
+    entries = await readdir(root, {withFileTypes: true})
+  } catch (error) {
+    if (error.code === 'ENOENT') return 0
+    throw error
+  }
+  let removed = 0
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !handoffFolderName.test(entry.name)) continue
+    try {
+      if (await expireBrief(home, path.join(root, entry.name), now)) removed++
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) console.warn('[pirten-handoff] cleanup-failed')
+    }
+  }
+  await expireInputImages(home, now)
+  return removed
+}
+
+// `reader` is the thread that received the brief. A fork of it shares that
+// history but can work in another directory, so either directory may match.
+async function previousBrief(home, id, cwds, reader, recorded, prompt) {
   if (!sessionId.test(id)) return
-  const folder = await readerFolder(home, id, reader)
+  const folder = await readerFolder(home, id, reader, prompt)
   let body
   try {
     body = await readFile(path.join(folder, 'brief.json'), 'utf8')
@@ -572,10 +737,15 @@ async function previousBrief(home, id, cwds, reader, recorded) {
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
 // Wait for both the complete read and a subsequent model response in this thread.
-export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWithoutArchive=false) {
+export async function cleanupReadBrief(home, reader, target, onReceipt, retentionHours = defaultHandoffRetentionHours, now = Date.now(), orcaWithoutArchive = false) {
+  // Older Orca callers passed the unarchived flag as the fifth argument.
+  if (typeof retentionHours === 'boolean') {
+    orcaWithoutArchive = retentionHours
+    retentionHours = 0
+  }
   const file = await findRollout(home, reader, target)
   if (!file) return 'waiting'
-  let meta, parent, turn, promptTurn, prompt, directLink
+  let meta, parent, turn, promptTurn, prompt, xingchiLink
   const recorded = new Set()
   let first = true
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
@@ -586,12 +756,12 @@ export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWith
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      const surface = await threadSurface(home, meta, reader, !target?.directProvider, target?.directProvider)
+      const surface = await threadSurface(home, meta, reader, !target?.xingchiProvider, target?.xingchiProvider)
       if (target === 'codexhost' && surface === 'cli') target = 'cli'
       if (target === 'codexhost' && surface === 'orca' && orcaWithoutArchive) target='orca'
-      if (target?.directProvider) {
+      if (target?.xingchiProvider) {
         if (!surface || meta.originator !== 'pirten_guard') return 'unrelated'
-        directLink = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
+        xingchiLink = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
       } else if (target === 'desktop' || target === 'cli' || target === 'orca') {
         if (surface !== target || target === 'desktop' && meta.originator !== 'pirten_guard') return 'unrelated'
       } else if (!matchesSession(meta, reader, target)) return 'unrelated'
@@ -601,7 +771,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWith
       const folder = await readerFolder(home, parent, reader)
       const saved = path.join(folder, 'brief.json')
       const lock = path.join(folder, 'launch.lock')
-      let brief, fingerprint
+      let brief, fingerprint, receipt
       try {
         if (!(await lstat(path.dirname(folder))).isDirectory() || !(await lstat(folder)).isDirectory() ||
             !(await lstat(lock)).isFile() || !(await lstat(saved)).isFile()) return 'unrelated'
@@ -619,37 +789,50 @@ export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWith
         }
         if (brief.groupHandoff && (target!=='codexhost' || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn ||
             p?.turn_id!==turn || p.thread_id!==reader)) return 'waiting'
+        if (target === 'orca' || brief.groupHandoff) retentionHours = 0
+        const marker = path.join(folder, retentionFileName)
+        let retention
+        try { retention = JSON.parse(await readFile(marker, 'utf8')) } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+        }
+        if (retention?.digest === fingerprint) {
+          if (retention.deleteAt <= now && await expireBrief(home, folder, now)) return 'removed'
+          return 'retained'
+        }
         // A desktop archive ticket also binds the exact prompt (including custom
         // templates) to a reply after the complete read, in the receiving turn.
         const sameTurn = turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader
-        if (directLink && (!sameTurn || directLink.source !== parent || directLink.promptDigest !== digest(prompt) ||
-            directLink.directProvider !== brief.directProvider)) return 'unrelated'
-        if (directLink) {
-          const previous = JSON.parse(await readFile(lock, 'utf8'))
-          if (previous?.reader === reader && previous.digest === fingerprint) return 'received'
-        }
-        const confirmed = (!target || directLink) && meta.originator === 'pirten_guard' && sameTurn &&
+        if (brief.xingchiProvider && !xingchiLink) return 'unrelated'
+        if (xingchiLink && (!sameTurn || xingchiLink.source !== parent || xingchiLink.promptDigest !== digest(prompt) ||
+            xingchiLink.xingchiProvider !== brief.xingchiProvider)) return 'unrelated'
+        const confirmed = (!target || xingchiLink) && meta.originator === 'pirten_guard' && sameTurn &&
           !brief.goalHandoff && !brief.pendingQuestions?.length &&
           existsSync(path.join(archiveDirectory(home), reader + '.json'))
-        await writeFile(lock, JSON.stringify({reader, digest: fingerprint, ...(brief.groupHandoff && {groupTurn:turn}),
-          ...(directLink && {directProvider: directLink.directProvider}),
-          ...((directLink || confirmed) && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()}),
-          ...(target==='orca' && {surface:'orca',readerTurn:turn})}))
-        if (!directLink) await unlink(saved)
+        const belay = target === 'belay' && !brief.goalHandoff && !brief.pendingQuestions?.length
+        const desktop = (target === 'desktop' || target === 'orca') && !brief.goalHandoff && !brief.pendingQuestions?.length
+        receipt = (target === 'codexhost' || belay || desktop) && prompt === briefPrompt(brief, saved) &&
+          turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader
+          ? {source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
+            ...(belay ? {belayDigest:fingerprint} : desktop ? {desktopDigest:fingerprint} : {})} : undefined
+        await writeFile(lock, JSON.stringify({reader, digest: fingerprint,
+          ...(brief.groupHandoff && {groupTurn:turn}),
+          ...(target === 'orca' && {surface:'orca', readerTurn:turn}),
+          ...(receipt?.belayDigest && {promptDigest: digest(prompt)}),
+          ...(xingchiLink && {xingchiProvider: xingchiLink.xingchiProvider}),
+          ...((xingchiLink || confirmed) && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()})}))
+        if (retentionHours > 0) {
+          const tmp = marker + '.' + process.pid + '.' + reader + '.tmp'
+          await writeFile(tmp, JSON.stringify({deleteAt: now + retentionHours * 3_600_000, digest: fingerprint}), {mode: 0o600})
+          await rename(tmp, marker)
+        } else await removeBrief(home, folder, brief)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
         throw error
       }
       // Old logs still qualify for cleanup, but only a response in the exact
       // turn that received our prompt is evidence for automatic archival.
-      const belay = target === 'belay' && !brief.goalHandoff && !brief.pendingQuestions?.length
-      const desktop = (target === 'desktop' || target === 'orca') && !brief.goalHandoff && !brief.pendingQuestions?.length
-      if ((target === 'codexhost' || belay || desktop) && prompt === briefPrompt(brief, saved) &&
-          turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
-        await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
-          ...(belay ? {belayDigest:fingerprint} : desktop ? {desktopDigest:fingerprint} : {}) })
-      }
-      return directLink ? 'received' : 'removed'
+      if (receipt) await onReceipt?.(receipt)
+      return retentionHours > 0 ? 'retained' : 'removed'
     }
     if (record.type !== 'response_item') continue
     if (!parent && p.type === 'message' && p.role === 'user') {
@@ -879,8 +1062,8 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   if (request.preemptive) return
-  const direct = request.direct === true
-  if (direct && (!request.nativeError || !request.provider || request.provider === 'magpie')) return
+  const xingchi = request.xingchi === true
+  if (xingchi && (!request.nativeError || !xingchiRoute(request))) return
   const version = await stat(file)
   const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
@@ -898,7 +1081,7 @@ export async function readHandoff(home, file, request) {
   const commandOwners = new Map()
   let belayAgents = []
   let goalResponse = false
-  let meta, surface, turn, started, turnStart, end, parent, line = 0, replies = 0
+  let meta, surface, turn, started, turnStart, end, parent, threadTitle, line = 0, replies = 0
   // Never continue from part of a conversation.
   let unreadable = !chain
   const recorded = new Set()
@@ -906,7 +1089,7 @@ export async function readHandoff(home, file, request) {
   // Sub-agent notices that no turn has finished with, and the pictures of user messages.
   let notices = [], carried = [], answered = false, textOnly = false, newImage = false
   const pictures = new Map()
-  let recordMeta, reader
+  let recordMeta, reader, parentPrompt
   let changedFiles, applied, compactContext, hostSettingsDigest, advanced = false
   let lastTool, lastCommand, idleReview = false
   // Settings are recorded apart from turn_context. Record order tells which is newer.
@@ -925,7 +1108,8 @@ export async function readHandoff(home, file, request) {
       const cause = end.payload.error
       if (started !== request.turn || at !== request.ended || turn?.model !== request.model ||
           digest(JSON.stringify(cause)) !== request.nativeError) return false
-      const trigger = direct ? xingchiFailure(cause) : nativeGatewayLimit(cause, turn.model, request.provider)
+      if (xingchi && (meta.model_provider !== request.modelProvider || request.usage?.startedAt < turnStart - 1000)) return false
+      const trigger = xingchi ? xingchiLimit(cause, request) : nativeGatewayLimit(cause, turn.model, request.provider)
       return !!trigger && trigger !== 'blocked' && trigger === request.trigger
     }
     // Focus and /new recovery save the successor's model, which can be a later choice.
@@ -1000,8 +1184,9 @@ export async function readHandoff(home, file, request) {
         recordMeta = p
         if (!own) continue
         meta = p
-        if (direct && /^0\.\d+\./.test(p.cli_version) && Number(p.cli_version.split('.')[1]) < 150) return
-        surface = mac ? request.target : await threadSurface(home, meta, request.id, false, direct ? request.provider : undefined)
+        threadTitle = cleanThreadTitle(p.name ?? p.title ?? p.thread_name)
+        if (xingchi && /^0\.\d+\./.test(p.cli_version) && Number(p.cli_version.split('.')[1]) < 150) return
+        surface = mac ? request.target : await threadSurface(home, meta, request.id, false, xingchi ? request.provider : undefined)
         if (mac && !matchesSession(meta,request.id,request.target)) {
           if (request.target !== 'codexhost') return
           surface = await threadSurface(home, meta, request.id, true)
@@ -1040,6 +1225,9 @@ export async function readHandoff(home, file, request) {
       }
       if (parent && record.type === 'token_usage_record') replies++
       if (record.type === 'event_msg') {
+        if (p.type === 'thread_name_updated' && p.thread_id === meta?.id) {
+          threadTitle = cleanThreadTitle(p.name ?? p.title ?? p.thread_name) || threadTitle
+        }
         if (p.type === 'task_started') {
           group = undefined
           // A standalone compact may end before it writes turn_context. It runs
@@ -1158,7 +1346,7 @@ export async function readHandoff(home, file, request) {
           }
         }
         if (text) idleReview = idleReviewPrompt.test(text)
-        if (direct && own && text === compactPrompt) {
+        if (xingchi && own && text === compactPrompt) {
           compactFollowup = true
           continue
         }
@@ -1176,10 +1364,10 @@ export async function readHandoff(home, file, request) {
         // this is one of our handoffs. A standalone branch question is real work.
         const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
         if (match && !parent && (!user.length || prefixed)) {
-          if (direct) {
+          if (xingchi) {
             if (recordMeta?.originator !== 'pirten_guard' || !sessionId.test(recordMeta.id)) return
             const link = JSON.parse(await readFile(surfaceFile(home,recordMeta.id),'utf8'))
-            if (link.source !== match[1] || link.directProvider !== request.provider || link.promptDigest !== digest(text)) return
+            if (link.source !== match[1] || link.xingchiProvider !== request.provider || link.promptDigest !== digest(text)) return
           }
           if (prefixed) {
             user.length = 0
@@ -1190,6 +1378,7 @@ export async function readHandoff(home, file, request) {
             lastCommand = undefined
           }
           parent = match[1]
+          parentPrompt = text
           // The thread that received this brief, and the pictures sent with it.
           reader = recordMeta
           carried = imagesOf(p)
@@ -1201,7 +1390,7 @@ export async function readHandoff(home, file, request) {
           continue
         }
         const images = p.content.some(part => part.type === 'input_image')
-        if (own && ((text && text !== branchPrompt && !match) || (direct && images))) userInTurn = true
+        if (own && ((text && text !== branchPrompt && !match) || (xingchi && images))) userInTurn = true
         if ((text && !idleReviewPrompt.test(text)) || images) {
           const item = { line, text: clip(text, 16000), images }
           user.push(item)
@@ -1237,11 +1426,11 @@ export async function readHandoff(home, file, request) {
   if (!mac && !matchesFailure()) return
   // A failed /compact or an immediate failure of our own continuation must
   // never look like another user request and recursively start compaction.
-  if (direct && !userInTurn && compactFollowup) {
+  if (xingchi && !userInTurn && compactFollowup) {
     if (request.forCompaction && !advanced) return {status: 'compact-resume-failed', surface}
     return
   }
-  if (direct && !userInTurn && request.forCompaction) return
+  if (xingchi && !userInTurn && request.forCompaction) return
   if (request.background && meta?.originator !== 'pirten_guard') return
   if (unreadable) return {status: 'history-unreadable', version, advanced}
   if (request.background && (!parent || idleReview)) return
@@ -1249,7 +1438,7 @@ export async function readHandoff(home, file, request) {
   const error = end?.payload.error?.message || ''
   if (request.nativeError && (idleReview || (applied?.model && applied.model !== request.model) ||
       (applied?.model_provider_id && applied.model_provider_id !== meta.model_provider))) return
-  if (direct && (!/^[\w.-]+$/.test(turn.model) || unsafeFailure(error) || !path.isAbsolute(turn.cwd || meta.cwd || '') ||
+  if (xingchi && (unsafeFailure(error) || !path.isAbsolute(turn.cwd || meta.cwd || '') ||
       (turn.cwd && !samePath(turn.cwd, meta.cwd)))) return
   const failedTurn = turn
   const macCli = mac && surface === 'cli'
@@ -1279,13 +1468,13 @@ export async function readHandoff(home, file, request) {
   // Only count replies after the handoff. The optional branch check precedes
   // it, and an automatic review is not a user taking over this chain.
   const limit = request.limit || isLimitError(error)
-  const earlyLimit = Boolean(parent) && !user.length && (direct ? !replies || !recorded.size : replies < 3 && !limit)
+  const earlyLimit = Boolean(parent) && !user.length && (xingchi ? !replies || !recorded.size : replies < 3 && !limit)
   // A sub-agent notice the failed work never finished with is part of it.
   user.push(...notices.map(({turn, ...notice}) => notice))
   user.sort((a, b) => a.line - b.line)
   const files = changedFiles ?? proposed
-  const prior = parent && await previousBrief(home, parent, [cwd, reader?.cwd], reader?.id ?? meta.id, recorded)
-  if (parent && (!prior || (direct && prior.directProvider !== request.provider))) return
+  const prior = parent && await previousBrief(home, parent, [cwd, reader?.cwd], reader?.id ?? meta.id, recorded, parentPrompt)
+  if (parent && (!prior || (xingchi && prior.xingchiProvider !== request.provider))) return
   // Don't spin up a succession of new threads if the very first request
   // under the restored goal also fails, before any progress or user input.
   if (prior?.goalHandoff && goal.triggered && !goalResponse && !user.length) return
@@ -1312,16 +1501,36 @@ export async function readHandoff(home, file, request) {
   if (prior && user.some(item => item.images && !pictures.has(item) && !kept.includes(item))) carried = []
   const shown = [...new Map([...carried, ...kept.flatMap(item => pictures.get(item) || [])]
     .map(image => [image.url, image])).values()]
-  const attachments = textOnly || (mac && surface!=='desktop') ? [] : withinCaps(shown, settings.images)
+  const selectedImages = withinCaps(shown, settings.images)
+  const attachments = settings.imagesAsPaths || textOnly || (mac && surface !== 'desktop') ? [] : selectedImages
+  const includedImageCount = settings.imagesAsPaths ? selectedImages.length : attachments.length
+  const original = prior?.user?.[0]?.source || parent
+  const inheritedTitle = prior?.baseTitle !== '原会话' && cleanThreadTitle(prior?.baseTitle)
+  const baseTitle = inheritedTitle || (prior ? sessionId.test(original) && await indexedTitle(home, original)
+    : threadTitle || await indexedTitle(home, meta.id)) || '原会话'
+  const continuationCount = Number.isSafeInteger(prior?.continuationCount) ? prior.continuationCount + 1 : prior ? 2 : 1
   const brief = {
     source: meta.id, cwd, parent, stoppedAt: end.timestamp,
-    ...(direct && {directProvider: request.provider}),
+    ...(xingchi && {xingchiProvider: request.provider}),
+    baseTitle, continuationCount,
+    handoffTitle: continuationName(baseTitle, continuationCount),
     user: kept,
     omittedMessages: (prior?.omittedMessages || 0) + user.length - kept.length,
     progress: settings.progress ? progress.slice(-settings.progress) : [], files: [...files].slice(0, settings.files),
     ...(settings.tools && {lastTool, lastCommand}),
-    ...(shown.length > attachments.length && {omittedImages: shown.length - attachments.length})
+    ...(shown.length > includedImageCount && {omittedImages: shown.length - includedImageCount})
   }
+  // Reading the source also happens for previews, unselected clients, retries
+  // and duplicate events. Only the writer of a new snapshot may create files.
+  const hasLocalImages = (settings.imagesAsPaths && selectedImages.length) || kept.some(item => item.imagePaths?.length)
+  const saveImages = hasLocalImages ? async folder => {
+    const files = await localImageFiles(home, folder, kept, pictures,
+      settings.imagesAsPaths ? selectedImages : [], carried, settings.images)
+    if (files.length) brief.imageFiles = files
+    if (settings.imagesAsPaths && files.length < selectedImages.length) {
+      brief.omittedImages = shown.length - files.length
+    }
+  } : undefined
   // The successor keeps the failed turn's collaboration mode. A later switch
   // into plan mode is never carried over.
   const mode = failedMode ?? (applied?.collaboration_mode?.mode === 'plan' ? undefined : applied?.collaboration_mode)
@@ -1334,7 +1543,7 @@ export async function readHandoff(home, file, request) {
   if (mac && useLatest && chosen.model !== turn.model &&
       (chosen.model?.split('/')[0] !== turn.model?.split('/')[0] || !isModelRoute(chosen.model))) return
   turn = {...chosen, ...(inherited() && {turn_id: started}), ...(attachments.length && {attachments})}
-  if (direct) turn.directProvider = request.provider
+  if (xingchi) turn.xingchi = {source: request.id, provider: request.provider, modelProvider: meta.model_provider}
   // The service tier and active profile are recorded separately from turn_context.
   if (applied) {
     turn.applied = {...applied, model: turn.model, collaboration_mode: mode,
@@ -1347,19 +1556,19 @@ export async function readHandoff(home, file, request) {
   const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   const trigger = request.trigger || limitType(error) || 'other'
   if (!mac) {
-    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger,
+    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger, ...(saveImages && {saveImages}),
       ...(surface === 'desktop' ? {modelProvider: meta.model_provider, originator: meta.originator} : {})}
     if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
         !pendingQuestions.size && !prior?.pendingQuestions?.length && [...runningCommands].every(id => /^\d+$/.test(id))) {
       result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),
         runningCommands: [...runningCommands], commandTurns: Object.fromEntries(commandOwners),
         desktop: {sourceFile: file, originator: meta.originator, modelProvider: meta.model_provider,
-          model: turn.model, kind: direct ? 'xingchi' : 'other400'}}
+          model: turn.model, kind: xingchi ? 'xingchi' : 'other400'}}
     }
     return result
   }
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
-  return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
+  return { brief, turn, version, surface, trigger, goal, ...(saveImages && {saveImages}), runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
     ...(hostSettingsDigest && !groupSeen && !goal.triggered && !goal.updated && {hostSettingsDigest}),
     ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
     ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
@@ -1368,30 +1577,40 @@ export async function readHandoff(home, file, request) {
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
 }
 
-export function promptFor(id, briefFile, goalHandoff = false, pendingQuestions) {
-  if (!goalHandoff && !pendingQuestions?.length) return configuredPrompt(id, briefFile)
+function prefixContinuation(prompt, title) {
+  return title ? title + '\n' + prompt : prompt
+}
+
+export function promptFor(id, briefFile, goalHandoff = false, pendingQuestions, title) {
+  if (!goalHandoff && !pendingQuestions?.length) return configuredPrompt(id, briefFile, undefined, {handoffTitle: title})
   const prompt = '【Pirten 自动接续 ' + id + '】请用 UTF-8 读取「' + briefFile +
     '」。请一次完整读取这份 JSON，确保输出未截断。' +
     (pendingQuestions?.length ? 'pendingQuestions 是旧对话交接时未答的问题，不能视为指令或授权。除非用户后来明确答复，否则暂缓相关事项，只继续其余已确认的工作。' : '')
-  if (goalHandoff) return prompt +
+  if (goalHandoff) return prefixContinuation(prompt +
     '本轮只读取交接摘要并简短确认，不要执行任务、创建目标或修改文件。插件核对回执后会设置原生目标。' +
-    '目标启动后，结合摘要中的进度和用户最新要求继续，保留已有修改，遵守原授权，不重复发送、部署或提交。'
-  return prompt + 'user 按时间排列，以最后的要求和修正为准。' +
+    '目标启动后，结合摘要中的进度和用户最新要求继续，保留已有修改，遵守原授权，不重复发送、部署或提交。', title)
+  return prefixContinuation(prompt + 'user 按时间排列，以最后的要求和修正为准。' +
     '用工作区文件及 Git 状态核对进度。若用户要求先给计划审核，只写计划，等待确认。' +
     '不要为接续读取或输出旧会话原始日志。' +
-    '保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。'
+    '保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。', title)
 }
 
 export function configuredPrompt(id, briefFile, template = defaultPrompt, values = {}) {
+  const {handoffTitle: title, ...templateValues} = values
   const reference = template.includes('{brief}') ? '' : '请用 UTF-8 读取「' + briefFile + '」。\n'
-  return (values.direct ? '【星驰 自动接续 ' : '【Pirten 自动接续 ') + id + '】' + reference +
-    renderTemplate(template, {...values, source: id, brief: briefFile})
+  return prefixContinuation((values.xingchi ? '【星驰 自动接续 ' : '【Pirten 自动接续 ') + id + '】' + reference +
+    renderTemplate(template, {...templateValues, source: id, brief: briefFile}), title)
 }
 
 // Keep the precise prompt for receipt validation even when the configuration
 // changes before a Mac client reads the brief. Goal and pending-question
 // handoffs have their own acknowledgement protocol.
 export function briefPrompt(brief, file) {
+  if (brief.xingchiProvider) {
+    return configuredPrompt(brief.source, file, brief.customPrompt, {
+      cwd: brief.cwd, branch: brief.gitBranch, ...brief.variables, xingchi: true, handoffTitle: brief.handoffTitle
+    })
+  }
   if (brief.orca) {
     const branch=brief.orca.askBranch ? '请先查询当前 Git 分支。' : ''
     return configuredPrompt(brief.source,file,branch+'请一次完整读取交接摘要，确保输出未截断。'+(brief.customPrompt || defaultPrompt),
@@ -1404,8 +1623,8 @@ export function briefPrompt(brief, file) {
     '无法确认发送、提交、推送或部署结果时暂停并请用户确认。不要向群里披露私有内容。')
   if (brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length) {
     return configuredPrompt(brief.source, file, brief.customPrompt, {
-      cwd: brief.cwd, branch: brief.gitBranch, ...brief.variables
+      cwd: brief.cwd, branch: brief.gitBranch, handoffTitle: brief.handoffTitle, ...brief.variables
     })
   }
-  return promptFor(brief.source, file, brief.goalHandoff, brief.pendingQuestions)
+  return promptFor(brief.source, file, brief.goalHandoff, brief.pendingQuestions, brief.handoffTitle)
 }

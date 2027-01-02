@@ -286,6 +286,45 @@ test('excluded clients, failure types and compaction do not even create an empty
   }
 })
 
+test('only a new in-scope handoff writes pictures, and a forwarded image uses a text path', async t => {
+  const root = await home(t)
+  const first = await stopped(root, {text:'第一张'})
+  const server = codex(root)
+  const preferences = continuation({imagesAsPaths:true})
+  const addImage = async (text, data) => {
+    const file = rollout(root, source)
+    const image = {type:'input_image', image_url:'data:image/png;base64,' + data}
+    const original = await readFile(file, 'utf8')
+    await writeFile(file, original.replace(user(text), record('response_item', {type:'message', role:'user',
+      content:[{type:'input_text', text}, image]})))
+  }
+  await addImage('第一张', 'AQID')
+  assert.equal(await go(root, {...first, preferences:{...preferences,targets:['desktop']}}, server), 'out-of-scope')
+  const folder = await folderOf(root)
+  assert.equal(existsSync(path.join(folder, 'images')), false)
+  const switchTab = async () => {
+    const [entry] = server.queue.splice(0, 1)
+    assert.equal(entry.input.length, 1)
+    assert.equal(entry.input[0].type, 'text')
+    await appendFile(rollout(root, uuid(2)), event('task_started', {turn_id:'running'}) + user(entry.input[0].text))
+    return 'resumed'
+  }
+  assert.equal(await go(root, {...first, preferences}, server, switchTab), 'resumed')
+  const summary = await json(path.join(folder, 'brief.json'))
+  assert.deepEqual([...await readFile(summary.imageFiles[0])], [1,2,3])
+  assert.equal(path.dirname(summary.imageFiles[0]), path.join(folder, 'images'))
+  await holdWriter(root, uuid(2))
+  const second = await again(root, first)
+  await addImage('再补一个要求', 'BAUG')
+  assert.equal(await go(root, {...second, preferences}, server), 'forwarded')
+  const [{input}] = server.of(uuid(2))
+  assert.equal(input.length, 1)
+  assert.equal(input[0].type, 'text')
+  const file = input[0].text.split('[图片本地路径] ').at(-1)
+  assert.deepEqual([...await readFile(file)], [4,5,6])
+  assert.equal(existsSync(path.join(await folderOf(root, 'second'), 'images')), false)
+})
+
 test('the configured multiline command reaches the checked queue and the scope can withdraw it', async t => {
   const root = await home(t)
   const request = await stopped(root, {approval:'on-request'})
@@ -294,7 +333,7 @@ test('the configured multiline command reaches the checked queue and the scope c
     handoffPrompt:'核对 {brief}\n{turn} · {source} · {cwd} · {provider} · {model}'})
   assert.equal(await go(root, {...request, preferences, deliveryMode:'background'}, server), 'needs-open')
   const brief = path.join(await folderOf(root), 'brief.json')
-  assert.equal(server.queue[0].input[0].text, '【Pirten 自动接续 ' + source + '】核对 ' + brief +
+  assert.equal(server.queue[0].input[0].text, '接续原会话\n【Pirten 自动接续 ' + source + '】核对 ' + brief +
     '\ntask · ' + source + ' · ' + root + ' · pirten · ' + model)
   const keep = savedSwitch([{spec:root, options:{providers:['pirten'], targets:['desktop']}}], root)
   const {withdrawPending} = await import('../launch.mjs')

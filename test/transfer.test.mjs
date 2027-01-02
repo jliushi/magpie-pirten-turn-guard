@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { branchPrompt, candidate, cleanupReadBrief, handoffError, limitType, promptFor, readHandoff } from '../handoff.mjs'
+import { branchPrompt, candidate, cleanupReadBrief, expireRetainedBriefs, handoffError, limitType, promptFor, readHandoff } from '../handoff.mjs'
 import { followUsage, handoffDelay, rescan } from '../pirten.hooks.mjs'
 import { childCandidate } from '../subagent.mjs'
 import { continuation } from '../config.mjs'
@@ -414,7 +414,7 @@ test('Upgrading mid-chain removes copied references and injected rules even afte
   const read = record('response_item', {type:'function_call_output', output:body})
   await writeFile(file.replace(id,reader), receiving + read + record('token_usage_record', {}) +
     user('继续 ' + oldRef) + ended(limit))
-  assert.equal(await cleanupReadBrief(home, reader), 'removed')
+  assert.equal(await cleanupReadBrief(home, reader, undefined, undefined, 0), 'removed')
   assert.equal(await transfer(home, {...request, id:reader}, async (turn, brief, path) => {
     assert.doesNotMatch(await readFile(path, 'utf8'), /pirten_ref:|old rules|\.jsonl/)
     assert.equal(brief.user[0].text, '继续检查，不要推送')
@@ -555,7 +555,7 @@ finally:
   const keys = []
   const run = (turn, brief, saved, options) => launchHandoff(turn, brief, saved, options, () => {
     assert.equal(keys.length, 0, 'restarted the helper after /new')
-    const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, promptFor(id, saved)],
+    const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, saved, turn.model, '接续原会话 ' + promptFor(id, saved)],
       {encoding:'utf8', windowsHide:true, timeout:10000})
     assert.equal(child.status, 0, child.stderr)
     const [code, diagnostic, sent] = JSON.parse(child.stdout)
@@ -567,7 +567,7 @@ finally:
   const result = await transfer(home, request, launch)
   assert.equal(result, 'same-tab')
   const root = path.join(home, 'pirten-handoff')
-  assert.deepEqual(keys, ['/new', '\r', promptFor(id, path.join(root, id, 'brief.json')), '\r'])
+  assert.deepEqual(keys, ['/new', '\r', '接续原会话 ' + promptFor(id, path.join(root, id, 'brief.json')), '\r'])
   for (const file of [path.join(id, 'launch.unsent'), id + '.focus.json', id + '.waiting.json']) {
     await assert.rejects(readFile(path.join(root, file)), {code:'ENOENT'})
   }
@@ -640,7 +640,7 @@ test('A changed route waits in the original tab without typing', {skip: process.
     await writeFile(path.join(home, 'thread-writer-locks', id + '.lock'), '')
     const original = candidate({...row, req: model}, +time, row.provider)
     const run = (turn, brief, file, options) => launchHandoff(turn, brief, file, options, () => {
-      const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, file, turn.model, promptFor(id, file)],
+      const child = spawnSync('py', ['-3', '-I', '-B', '-c', script, import.meta.dirname, file, turn.model, '接续原会话 ' + promptFor(id, file)],
         {encoding:'utf8', windowsHide:true, timeout:10000})
       assert.equal(child.status, 0, child.stderr)
       const [code, keys] = JSON.parse(child.stdout)
@@ -744,7 +744,7 @@ test('Only a full read followed by model activity deletes the brief, and the cha
   await appendFile(usage, JSON.stringify({...row, session:reader, native_session:reader, status:200, upstream_status:200}) + '\n')
   await poll(+time, 'alternate')
   assert.deepEqual(successes, [reader])
-  assert.equal(await cleanupReadBrief(home, reader), 'removed')
+  assert.equal(await cleanupReadBrief(home, reader, undefined, undefined, 0), 'removed')
   assert.equal(await cleanupReadBrief(home, reader), 'absent')
   await assert.rejects(readFile(saved), {code:'ENOENT'})
   assert.equal(await transfer(home, request, () => assert.fail('duplicate')), 'duplicate')
@@ -753,6 +753,30 @@ test('Only a full read followed by model activity deletes the brief, and the cha
   assert.equal(await transfer(home, {...request, id:reader}, (turn, brief) => {
     assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '新要求'])
   }), 'launched')
+})
+
+test('a retained brief stays available for manual reuse and expires with its marker', async t => {
+  const {home, file, log} = await fixture(t)
+  let saved
+  await transfer(home, request, (turn, brief, path) => { saved = path })
+  const body = await readFile(saved, 'utf8')
+  const reader = id.slice(0, -1) + '9'
+  const next = file.replace(id, reader)
+  const prefix = log.replace(id, reader).replace(user('继续检查，不要推送'), user(branchPrompt))
+  const output = text => record('response_item', {
+    type:'custom_tool_call_output', call_id:'read',
+    output: [{type:'input_text', text:'Script completed'}, {type:'input_text', text:'Output:\r\n' + text + '\r\n'}]
+  })
+  const reply = record('token_usage_record', {})
+  await writeFile(next, prefix + user(promptFor(id, saved)) + output(body) + reply + user('手动继续') + ended(limit))
+  const receipts = []
+  assert.equal(await cleanupReadBrief(home, reader, undefined, receipt => receipts.push(receipt), 24, +time), 'retained')
+  assert.equal(receipts.length, 0)
+  assert.equal((await readFile(saved, 'utf8')).length, body.length)
+  assert.equal(await cleanupReadBrief(home, reader, undefined, receipt => receipts.push(receipt), 24, +time + 23 * 60 * 60_000), 'retained')
+  assert.equal(receipts.length, 0)
+  assert.equal(await expireRetainedBriefs(home, +time + 24 * 60 * 60_000 + 1), 1)
+  await assert.rejects(readFile(saved), {code:'ENOENT'})
 })
 
 test('An unrelated conversation or a changed brief cannot trigger cleanup', async t => {
@@ -818,7 +842,7 @@ for (const format of ['object', 'tuple', 'settled']) test('Wrapped exec ' + form
   await appendFile(next, wrapped(body))
   assert.equal(await cleanupReadBrief(home, reader), 'waiting')
   await appendFile(next, reply + user('核对进度') + ended(limit))
-  assert.equal(await cleanupReadBrief(home, reader), 'removed')
+  assert.equal(await cleanupReadBrief(home, reader, undefined, undefined, 0), 'removed')
   assert.equal(await transfer(home, {...request, id:reader}, (turn, brief) => {
     assert.deepEqual(brief.user.map(item => item.text), ['继续检查，不要推送', '核对进度'])
   }), 'launched')

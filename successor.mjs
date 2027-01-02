@@ -7,7 +7,6 @@ import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
 import { branchPrompt, digest, findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
-import { directXingchi } from './xingchi.mjs'
 import { controlChannel } from './codex-control.mjs'
 
 const run = promisify(execFile)
@@ -20,7 +19,7 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
   const child = spawn(codex[0], [...codex.slice(1), 'app-server', shared ? 'proxy' : '--stdio'],
     {env, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']})
   const waiting = new Map()
-  let sequence = 0, failed, observeTurn
+  let sequence = 0, failed, observeTurn, listener
   const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve) })
   function fail(error) {
     failed ??= error
@@ -37,6 +36,7 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
     // Through the shared daemon, leave them to the user's own window.
     if (message.method) {
       observeTurn?.(message.method, message.params)
+      listener?.(message.method, message.params)
       if (message.id !== undefined && !shared) send({id: message.id, error: {code: -32601, message: 'unsupported'}})
       return
     }
@@ -50,6 +50,8 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
   if (!control) createInterface({input: child.stdout}).on('line', receive)
   const send = control ? control.send : message => child.stdin.write(JSON.stringify(message) + '\n')
   return {
+    exited,
+    onEvent(fn) { listener = fn },
     // A standalone server owns the task. Install this listener before resume
     // so a fast start or finish cannot race its RPC reply.
     holdForTurn(thread, onTurn) {
@@ -88,11 +90,11 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
       })
     },
     // The writer lock is released when the process exits, so wait for it.
-    async close() {
-      if (child.exitCode !== null) return
-      const timer = setTimeout(() => child.kill(), 10_000)
+    async close(grace = 10_000) {
+      if (child.exitCode !== null || child.signalCode !== null) return
+      const timer = setTimeout(() => child.kill(), grace)
       if (control) control.close()
-      else child.stdin.end()
+      else if (!child.stdin.writableEnded) child.stdin.end()
       await exited
       clearTimeout(timer)
     }
@@ -155,7 +157,7 @@ export function sandboxFor(policy) {
 
 // The settings readHandoff chose: the failed turn's, with the user's later choices.
 function threadOptions(turn, cwd, modelProvider, desktop) {
-  const provider = turn.directProvider || modelProvider || desktop?.modelProvider || 'magpie'
+  const provider = turn.xingchi?.modelProvider || modelProvider || desktop?.modelProvider || 'magpie'
   const prior = turn.applied || {}
   const policy = sandboxFor(turn.sandbox_policy)
   const model = turn.model
@@ -294,8 +296,8 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   // Cold resume, with no settings overrides and no queued input, exposes defaults
   // that would otherwise silently replace the original policy on desktop.
   const resumed = await open(codex, environment(home), async server => {
-    if (turn.directProvider) {
-      await checkDirectRoute(server, turn, options.start.cwd)
+    if (turn.xingchi) {
+      await checkXingchiSource(server, turn, options.start.cwd)
       // Loading a queued thread would start a model turn on this helper.
       const queue = await server.call('thread/queue/list', {threadId: thread})
       if (queue?.data?.length !== 0 || queue.nextCursor) throw new Error('session-changed')
@@ -316,10 +318,12 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   }
 }
 
-export async function checkDirectRoute(server, turn, cwd) {
-  if (!turn.directProvider) return
-  const {config} = await server.call('config/read', {cwd, includeLayers: false})
-  if (!directXingchi(config, turn.directProvider)) profileError('direct-provider')
+async function checkXingchiSource(server, turn, cwd) {
+  if (!turn.xingchi) return
+  const {source, modelProvider} = turn.xingchi
+  const {thread} = await server.call('thread/read', {threadId: source, includeTurns: false})
+  if (thread?.id !== source || thread.modelProvider !== modelProvider || thread.model !== turn.model ||
+      !samePath(thread.cwd, cwd)) profileError('source')
 }
 
 // A cold read of the source must retain Codex's persisted permissions. Do not
@@ -338,7 +342,7 @@ export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTa
   if (!codex) throw new Error('app-server-missing')
   const options = threadOptions(turn, cwd, modelProvider, desktop)
   const thread = await open(codex, environment(home), async server => {
-    await checkDirectRoute(server, turn, cwd)
+    await checkXingchiSource(server, turn, cwd)
     // On a retry the caller has already checked that no message is queued.
     // Never start another thread once the server supplied a usable ID.
     const response = existing
@@ -348,7 +352,7 @@ export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTa
     if (!existing && threadId.test(id)) await saveTarget?.(id, true)
     checkThread(response, options, id)
     if (existing && response.thread.turns?.length) throw new Error('session-changed')
-    if (turn.directProvider) {
+    if (turn.xingchi) {
       // A named, empty thread persists across Codex restarts. Its first item
       // will be the ordinary handoff prompt consumed by the official client.
       if (!title) profileError('title')
@@ -455,7 +459,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   if (!codex) throw new Error('app-server-missing')
   let thread = prior?.thread
   const inspect = () => open(codex, env, async server => {
-    await checkDirectRoute(server, turn, brief.cwd)
+    await checkXingchiSource(server, turn, brief.cwd)
     return queueState(server, thread, source)
   })
   const started = () => handoffStarted(home, thread, source)
@@ -504,7 +508,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   async function requeue() {
     if (await started()) return false
     return open(codex, env, async server => {
-      await checkDirectRoute(server, turn, brief.cwd)
+      await checkXingchiSource(server, turn, brief.cwd)
       const {matches, foreign} = await waitingMessage(server)
       return !foreign && matches.length === 1
     })
@@ -520,18 +524,12 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     thread = id
     await remember(false, false, initializing)
   }
-  const prepared = () => ({thread, started: false, cancel, requeue, ...(!turn.directProvider && {activate})})
+  const prepared = () => ({thread, started: false, cancel, requeue, ...(!turn.xingchi && {activate})})
   // The terminal helper finds a shared tab by the name in its status line.
   // Generated titles often repeat along a chain of handoffs.
   const title = async (server, id) => {
-    if (turn.directProvider) {
-      const original = await server.call('thread/read', {threadId: source, includeTurns: false})
-      if (original.thread?.id !== source || original.thread.modelProvider !== turn.directProvider ||
-          !samePath(original.thread.cwd, brief.cwd)) profileError('source')
-      const base = (original.thread.name || '原会话').replace(/[\r\n]/g, ' ').trim()
-      const priorName = /^接续(\d*)(.+)$/.exec(base)
-      const next = priorName ? '接续' + (Number(priorName[1] || 1) + 1) + priorName[2] : '接续' + base
-      await server.call('thread/name/set', {threadId: id, name: Array.from(next).slice(0, 82).join('')})
+    if (brief.handoffTitle) {
+      await server.call('thread/name/set', {threadId: id, name: brief.handoffTitle})
       return
     }
     if (surface === 'desktop' && desktop) {
@@ -592,7 +590,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   }
   await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
   await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key,
-    ...(turn.directProvider && {directProvider: turn.directProvider, promptDigest: digest(prompt)})}), {mode: 0o600})
+    ...(turn.xingchi && {xingchiProvider: turn.xingchi.provider, promptDigest: digest(prompt)})}), {mode: 0o600})
   async function remember(submitted, cancelled = false, initializing = false, resubmitted = false, acked = false) {
     const tmp = saved + '.' + process.pid + '.tmp'
     await writeFile(tmp, JSON.stringify({thread, turn: turn.turn_id, submitted, cancelled, initializing,
@@ -602,7 +600,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   let attempted = false
   try {
     await open(codex, env, async server => {
-      await checkDirectRoute(server, turn, brief.cwd)
+      await checkXingchiSource(server, turn, brief.cwd)
       const {matches, branches, foreign} = await queueState(server, thread, source)
       if (foreign || matches.length || branches.length > (desktop?.askBranch ? 1 : 0)) throw new Error('queue-conflict')
       if (desktop?.askBranch && !branches.length) {

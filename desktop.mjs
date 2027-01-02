@@ -44,7 +44,7 @@ async function identity(thread,id,cwd,proof) {
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
     (desktopOrigins.has(thread.originator) || thread.originator==='orca_desktop' && proof.orcaSource && proof.orcaReader) &&
     thread.originator===proof.originator && thread.model===proof.model &&
-    thread.modelProvider===proof.modelProvider && (proof.kind==='xingchi' || ['openai','magpie'].includes(proof.modelProvider))
+    thread.modelProvider===proof.modelProvider && ['openai','magpie'].includes(proof.modelProvider)
 }
 
 // 独立的只读客户端可能把另一进程仍在执行的轮次显示为 interrupted。

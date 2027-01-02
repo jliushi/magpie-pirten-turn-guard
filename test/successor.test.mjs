@@ -323,7 +323,7 @@ test('terminal handoff queues first and only then passes the thread to the helpe
   assert.equal(status, 'resumed')
   assert.equal(prepared[0].surface, 'cli')
   assert.equal(prepared[0].turn.effort, 'xhigh')
-  assert.match(prepared[0].prompt, new RegExp('^【Pirten 自动接续 ' + id + '】'))
+  assert.match(prepared[0].prompt, new RegExp('^接续原会话\n【Pirten 自动接续 ' + id + '】'))
 })
 
 test('an open thread is confirmed only after its own handoff message is recorded', async t => {
@@ -840,7 +840,7 @@ test('two nearby limits use different snapshots and a background successor reads
     user(promptFor(id,saved)) + record('response_item',{type:'function_call_output',output:body}) + record('token_usage_record',{})
   const failure = record('event_msg',{type:'task_complete',turn_id:'chain',error:{message:limit}})
   await writeFile(file, history + failure)
-  assert.equal(await cleanupReadBrief(root,successor),'removed')
+  assert.equal(await cleanupReadBrief(root,successor,undefined,undefined,0),'removed')
   await assert.rejects(readFile(saved),{code:'ENOENT'})
   assert.ok(await readFile(next,'utf8'))
   const usage = path.join(root,'usage.jsonl')
@@ -1147,7 +1147,7 @@ test('Windows waits for the exact reply and writer release across restarts, then
   await x.poll()
   assert.deepEqual(x.cleanup,[successor])
   assert.deepEqual(x.archived,[])
-  assert.equal(await x.receipt(),'removed')
+  assert.equal(await x.receipt(),'retained')
   x.state.locked=true
   await x.poll()
   assert.deepEqual(x.reports,[])
@@ -1169,7 +1169,7 @@ test('Windows keeps unconfirmed, edited and unrelated sources even after a full 
     {extra:record('response_item',{type:'function_call',name:'request_user_input_async',call_id:'q'})},
     {extra:record('response_item',{type:'message',role:'developer',content:[{type:'input_text',text:'<command_sessions>running 12</command_sessions>'}]})}]) {
     const x = await windowsHandoff(t,options)
-    assert.equal(await x.receipt(),'removed')
+    assert.equal(await x.receipt(),'retained')
     await x.poll()
     assert.deepEqual(x.archived,[])
   }
@@ -1191,7 +1191,7 @@ test('Windows rechecks source activity, scope, queue, goal, sidebar and receivin
     }
   })) {
     const x = await windowsHandoff(t)
-    assert.equal(await x.receipt(),'removed')
+    assert.equal(await x.receipt(),'retained')
     await change(x)
     await x.poll()
     x.state.active=true

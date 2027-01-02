@@ -1,7 +1,7 @@
 import { open } from 'node:fs/promises'
 import path from 'node:path'
-import { digest, nativeGatewayLimit, sessionId, sessionSurface, unsafeFailure } from './handoff.mjs'
-import { xingchiFailure } from './xingchi.mjs'
+import { digest, isLocalCodexUsage, isResponsesEndpoint, nativeGatewayLimit, sessionId, sessionSurface, unsafeFailure } from './handoff.mjs'
+import { xingchiFailure, xingchiLimit, xingchiRoute } from './xingchi.mjs'
 
 // The index is a hint. Only the last completed task of a user conversation
 // can trigger a handoff. readHandoff subsequently checks the full record.
@@ -29,30 +29,48 @@ export function terminalEvent(tail) {
   if (task?.error) return task
 }
 
+// Keep only routing data for the most recent local main-thread request. A
+// child, title or model-list request is not evidence for a failed user turn.
+export function magpieUsage(row, since, now) {
+  if (row?.kind || !isLocalCodexUsage(row, {includeGuard: true}) || !isResponsesEndpoint(row.ep) ||
+      (row.thread_id && row.thread_id !== row.session) ||
+      typeof row.provider !== 'string' || !row.provider) return
+  const startedAt = Date.parse(row.t)
+  const ended = startedAt + Number(row.ms)
+  if (!Number.isFinite(ended) || ended < since || ended < startedAt || ended > now + 5000) return
+  const model = row.req || row.model
+  const status = row.upstream_status ?? row.status
+  const reason = row.err || row.err_code || row.err_type
+    ? xingchiFailure({message: row.err, code: row.err_code, type: row.err_type, status}) : undefined
+  const cancelled = row.err_type === 'agent_canceled' || unsafeFailure(row.err)
+  return {id: row.session, provider: row.provider, model, startedAt, ended,
+    status: !cancelled && status === row.status ? status : undefined, reason}
+}
+
 // No raw errors, conversation content or file paths are persisted in the job.
-export function nativeFailure(row, event, {providers, routes, since, now}) {
+export function nativeFailure(row, event, {providers, routes, since, now, usageBySession}) {
   if (!event || !sessionId.test(row.id) || !Number.isFinite(event.ended) || event.ended < since || event.ended > now + 5000) return
-  const {id, model, model_provider: route} = row
-  const direct = routes.has(route) && route !== 'magpie'
-  if (!direct && route !== 'magpie') return
-  const surface = sessionSurface(row, id, false, direct ? route : undefined)
-  if (!surface || typeof model !== 'string') return
+  const {id, model, model_provider: modelProvider} = row
+  if (!sessionSurface(row, id) || typeof model !== 'string') return
   const {error, turn, ended} = event
   const message = typeof error === 'string' ? error : error.message
-  let trigger, provider
-  if (direct) {
-    if (!/^[\w.-]+$/.test(model)) return
-    provider = route
-    trigger = xingchiFailure(error)
-    if (trigger === 'blocked') return {id, provider, turn, ended, direct, blocked: true}
-    if (trigger !== 'turn' || unsafeFailure(message)) return
-  } else {
-    provider = model.split('/')[0]
-    trigger = nativeGatewayLimit(error, model, provider)
-    if (!providers.has(provider) || !trigger) return
+  const recent = usageBySession?.get(id)
+  const usage = recent && Math.abs(recent.ended - ended) <= 10_000 ? recent : undefined
+  const provider = model.includes('/') ? model.split('/')[0] : usage?.provider
+  if (!provider) return
+  const request = {id, provider, model, turn, ended, startedAt: ended, limit: true,
+    nativeError: digest(JSON.stringify(error))}
+  if (routes.has(provider)) {
+    const job = {...request, xingchi: true, modelProvider, ...(usage && {usage})}
+    if (!xingchiRoute(job)) return
+    const trigger = xingchiLimit(error, job)
+    if (trigger === 'blocked') return {id, provider, turn, ended, xingchi: true, blocked: true}
+    if (trigger === 'turn' && !unsafeFailure(message)) return {...job, trigger}
+    return
   }
-  return {id, provider, model, turn, ended, startedAt: ended, trigger, limit: true,
-    nativeError: digest(JSON.stringify(error)), ...(direct && {direct: true})}
+  if (modelProvider !== 'magpie' || !providers.has(provider)) return
+  const trigger = nativeGatewayLimit(error, model, provider)
+  if (trigger) return {...request, trigger}
 }
 
 // Bound the fast path even for multi-gigabyte conversations. A partial write

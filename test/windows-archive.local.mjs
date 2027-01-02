@@ -11,7 +11,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {candidate, cleanupReadBrief, findRollout, handoffFolder, turnKey} from '../handoff.mjs'
-import {configuredXingchi, createNativeGuard} from '../codex-watcher.mjs'
+import {createNativeGuard} from '../codex-watcher.mjs'
 import {appServer, findDesktopCodex, successorFor, withServer, writerHeld} from '../successor.mjs'
 import {transfer} from '../launch.mjs'
 import {archiveRow} from '../threads.mjs'
@@ -21,11 +21,10 @@ import {compactPrompt} from '../xingchi.mjs'
 const compact = process.argv.includes('--xingchi-compact')
 const gated = compact && process.argv.includes('--gated')
 const shared = compact && !gated && !process.argv.includes('--cold')
-const direct = compact || process.argv.includes('--xingchi')
+const xingchi = compact || process.argv.includes('--xingchi')
 const bin = process.argv.includes('--cli') ? [process.argv.at(-1)] : await findDesktopCodex()
 assert.ok(bin, 'Install Codex for Windows first')
 const openai = process.argv.includes('--openai')
-assert.ok(!(openai && direct), 'select one isolated route')
 const endpoint = openai ? '/backend-api/codex' : '/v1'
 // A Windows control socket's full path must fit SUN_LEN.
 const prefix = shared ? 'xc-test-' : 'pirten-local-desktop-'
@@ -36,9 +35,11 @@ const env = {HOME:root, USERPROFILE:root, CODEX_HOME:home, TEMP:root, TMP:root,
   GIT_ALLOW_PROTOCOL:'file', GIT_TERMINAL_PROMPT:'0', NO_PROXY:'127.0.0.1,localhost',
   HTTP_PROXY:'http://127.0.0.1:1', HTTPS_PROXY:'http://127.0.0.1:1',
   SystemRoot:process.env.SystemRoot, Path:process.env.PATH, ComSpec:process.env.ComSpec}
-const provider = direct ? 'isolated_direct' : openai ? 'openai' : 'magpie'
-const model = direct ? 'gpt-5.4' : 'isolated/example'
-const failure = direct ? '当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话。'
+const provider = openai ? 'openai' : 'magpie'
+const supplier = xingchi ? 'my-star' : 'isolated'
+const model = supplier + '/example'
+const usageFile = path.join(root, 'usage.jsonl')
+const failure = xingchi ? '当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话。'
   : '当前会话已达 100 轮上限，请新开会话继续。'
 const initial = 'local test ' + randomUUID()
 const methods = [], unexpected = []
@@ -59,6 +60,7 @@ const local = createServer(async (req,res) => {
   }
   let body = ''
   for await (const part of req) body += part
+  assert.equal(JSON.parse(body).model, model)
   if (++calls === 1) {
     res.writeHead(400, {'Content-Type':'application/json'})
     res.end(JSON.stringify({error:{message:failure, type:'invalid_request_error', code:'invalid_request_error'}}))
@@ -70,7 +72,8 @@ const local = createServer(async (req,res) => {
   if (compact) {
     const last = JSON.parse(body).input.filter(item=>item.role==='user').at(-1).content[0].text
     if (calls===2) {
-      assert.match(last,/CONTEXT CHECKPOINT COMPACTION/)
+      if (openai) assert.equal(JSON.parse(body).input.at(-1).type,'compaction_trigger')
+      else assert.match(last,/CONTEXT CHECKPOINT COMPACTION/)
       assert.ok(body.includes(initial))
     } else {
       assert.equal(calls,3)
@@ -78,11 +81,17 @@ const local = createServer(async (req,res) => {
       assert.ok(body.includes(summary))
     }
   }
-  if (calls === 2 && !compact) {
+  if (calls === 2 && compact && openai) {
+    item = {type:'compaction', id:'cmp_' + randomUUID(), encrypted_content:summary}
+    events.push({type:'response.output_item.added',item,output_index:0})
+  } else if (calls === 2 && !compact) {
     const prompt = JSON.parse(body).input.filter(i=>i.role === 'user').at(-1).content[0].text
-    if (direct) {
-      assert.ok(prompt.startsWith('【星驰 自动接续 ' + source + '】'))
-      assert.ok(!body.includes(initial) && !body.includes('由 Pirten百轮守护 自动建立'))
+    if (xingchi) {
+      assert.ok(prompt.includes('【星驰 自动接续 ' + source + '】'))
+      assert.ok(!body.includes('由 Pirten百轮守护 自动建立'))
+      // Codex may use the first message as its chat title. Only that title
+      // can contain the original task until the successor reads the brief.
+      assert.ok(!body.replace('接续' + initial, '').includes(initial))
     }
     const file = prompt.match(/「([^」]*brief\.json)」/)[1]
     assert.ok(file.startsWith(path.join(home,'pirten-handoff',source + '.')))
@@ -91,7 +100,7 @@ const local = createServer(async (req,res) => {
       name:'exec_command',arguments:JSON.stringify({cmd,login:false})}
     events.push({type:'response.output_item.added',item:{...item,arguments:''},output_index:0})
   } else {
-    if (direct && !compact) assert.ok(body.includes(initial), 'task received from brief.json')
+    if (xingchi && !compact) assert.ok(body.replace('接续' + initial, '').includes(initial), 'task received from brief.json')
     item = {type:'message',id:'msg_'+randomUUID(),role:'assistant',status:'completed',content:[{type:'output_text',text}]}
     events.push({type:'response.output_item.added',item:{...item,content:[]},output_index:0},
       {type:'response.output_text.delta',delta:text,item_id:item.id,output_index:0,content_index:0})
@@ -134,8 +143,8 @@ async function verifyCompact(server, failed, original, before) {
   const at = Date.parse(failed.timestamp)
   let result
   guard = createNativeGuard(home, {
-    now:()=>at+3000, routes:()=>new Set([provider]), binaries:()=>[bin], open:server,
-    options:()=>({xingchiEnabled:true, xingchiSince:at-1, deliveryMode:'background'}),
+    now:()=>at+3000, usage:usageFile, binaries:()=>[bin], open:server,
+    options:()=>({providers:['isolated'], xingchiEnabled:true, xingchiProviders:[supplier], xingchiSince:at-1, deliveryMode:'background'}),
     report:(thread,status)=>{ if (thread===source) result=status },
     deliver:()=>assert.fail('unexpected new thread')
   })
@@ -172,14 +181,11 @@ async function run() {
   await new Promise(resolve=>local.listen(0,'127.0.0.1',resolve))
   assert.equal(local.address().address, '127.0.0.1')
   const url = 'http://' + local.address().address + ':' + local.address().port + endpoint
-  // Exercise a direct conversation on a machine with another default provider.
-  const other = direct ? '[model_providers.magpie]\nname="unused"\nbase_url="'+url+'/unused"\nwire_api="responses"\n' : ''
   const route = openai ? 'openai_base_url="'+url+'"' :
-    'model_provider="magpie"\n'+other+'[model_providers.'+provider+']\nname="isolated"\nbase_url="'+url+'"\n' +
+    'model_provider="magpie"\n[model_providers.'+provider+']\nname="isolated"\nbase_url="'+url+'"\n' +
     'wire_api="responses"\nrequest_max_retries=0\nstream_max_retries=0'
   await writeFile(path.join(home,'config.toml'), 'model="'+model+'"\ncheck_for_update_on_startup=false\n'+route+
     '\n[features]\napps=false\nplugins=false\n[analytics]\nenabled=false\n')
-  assert.equal(configuredXingchi(home).size, 0, 'production guard refuses all loopback addresses')
   if (shared) {
     const socket = path.join(home,'app-server-control','app-server-control.sock')
     owner = spawn(bin[0],['app-server','--listen','unix://'],{env,cwd,windowsHide:true,stdio:'ignore'})
@@ -193,27 +199,22 @@ async function run() {
   await old.call('turn/start',{threadId:source,input:[{type:'text',text:initial,text_elements:[]}]})
   const failed = await completed(source)
   assert.ok(failed.payload.error?.message.includes(failure),failed.payload.error?.message)
-  const usage = {t:failed.timestamp,ms:0,agent:'codex',session:source,provider:'isolated',req:model,
+  const usage = {t:failed.timestamp,ms:0,agent:'codex',session:source,provider:supplier,req:model,
     status:400,upstream_status:400,ep:endpoint+'/responses',err:failure}
+  if (xingchi) await writeFile(usageFile,JSON.stringify(usage)+'\n')
   const original = await findRollout(home, source)
   const before = await readFile(original)
-  // Only the guard's read-only verification sees a fixture URL. Codex's
-  // configuration, environment and every model connection stay on loopback.
+  // Record the real RPCs. No user provider, configuration or model is substituted.
   const server = (cmd,_,work,mode) => withServer(cmd,env,async rpc => {
-    if (!direct) return work(rpc)
+    if (!xingchi) return work(rpc)
     return work({holdForTurn:rpc.holdForTurn.bind(rpc),async call(method, args) {
       methods.push(method)
       if (compact) {
         assert.ok(!['thread/inject_items','thread/start','thread/archive'].includes(method))
         if (args.threadId) assert.equal(args.threadId,source)
       } else assert.ok(!['thread/inject_items','turn/start','thread/compact/start'].includes(method))
-      const reply = await rpc.call(method, args)
-      if (method === 'config/read') {
-        const route = reply.config.model_providers[provider]
-        assert.equal(route.base_url, url)
-        route.base_url = 'https://api.xingchiapi.com/v1'
-      }
-      return reply
+      assert.notEqual(method, 'config/read')
+      return rpc.call(method, args)
     }})
   },mode)
   if (compact) return verifyCompact(server,failed,original,before)
@@ -229,15 +230,17 @@ async function run() {
       return 'desktop'
     },undefined,{binaries:()=>[bin]})
   let status
-  if (direct) {
+  if (xingchi) {
     let pending, state
     guard = createNativeGuard(home, {
       now: () => Date.parse(failed.timestamp) + 2000,
-      options: () => ({xingchiEnabled:true, xingchiStrategy:'handoff', xingchiSince:Date.parse(failed.timestamp)-1, archiveOriginal:true, delaySeconds:1}),
-      routes: () => new Set([provider]), status: value => { state = value },
+      options: () => ({providers:['isolated'], xingchiEnabled:true, xingchiProviders:[supplier], xingchiStrategy:'handoff', xingchiSince:Date.parse(failed.timestamp)-1, archiveOriginal:true, delaySeconds:1}),
+      usage: usageFile, status: value => { state = value },
       deliver(dir, request) {
         assert.equal(request.turn, failed.payload.turn_id)
-        assert.ok(request.direct && request.nativeError)
+        assert.ok(request.xingchi && request.nativeError)
+        assert.equal(request.provider, supplier)
+        assert.equal(request.modelProvider, provider)
         assert.equal(pending, undefined)
         return pending = deliver(dir, request)
       }
@@ -257,16 +260,16 @@ async function run() {
   const reply = await completed(reader)
   assert.ok(!reply.payload.error,reply.payload.error?.message)
   assert.equal(calls,3)
-  if (direct) {
+  if (xingchi) {
     assert.deepEqual(await readFile(original),before)
     await guard.poll()
     const folder = handoffFolder(home, source, await turnKey(home, source, failed.payload.turn_id))
     assert.equal(JSON.parse(await readFile(path.join(folder, 'launch.lock'), 'utf8')).reader,reader)
-    assert.equal(await cleanupReadBrief(home,reader,{directProvider:provider}),'received')
+    assert.equal(await cleanupReadBrief(home,reader,{xingchiProvider:supplier}),'retained')
     await guard.close()
-  } else assert.equal(await cleanupReadBrief(home,reader),'removed')
+  } else assert.equal(await cleanupReadBrief(home,reader),'retained')
   const results = []
-  const poll = () => pollDesktopArchives(home,{direct,active:()=>true,stopped:()=>false,server,find:()=>bin,
+  const poll = () => pollDesktopArchives(home,{xingchi,active:()=>true,stopped:()=>false,server,find:()=>bin,
     cleanup:()=>assert.fail('missing receipt'),report:(...values)=>results.push(values)})
   assert.ok(await writerHeld(home,source))
   await poll()
@@ -282,7 +285,7 @@ async function run() {
   assert.deepEqual(await readdir(path.join(home,'pirten-handoff','windows-archives')),[])
   assert.equal(calls,3)
   assert.deepEqual(unexpected,[])
-  console.log(direct ? 'Xingchi' : 'Pirten', 'offline Codex verified: failed turn, full brief read, response, writer release, source archived, reader retained.')
+  console.log(xingchi ? 'Xingchi' : 'Pirten', 'offline Codex verified: failed turn, full brief read, response, writer release, source archived, reader retained.')
 }
 try {
   await run()

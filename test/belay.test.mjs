@@ -77,7 +77,7 @@ test('Belay 识别百次上限后的跨日提示，核对实际失败轮次并�
   const invoke=()=>transfer(home,{...pick(err),askBranch:true,belayConnect:async()=>api})
   assert.equal(await invoke(),'belay-started')
   assert.equal(await invoke(),'duplicate')
-  assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),[branchPrompt,promptFor(id,saved)])
+  assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),[branchPrompt,promptFor(id,saved,false,undefined,'接续原会话')])
   assert.equal(JSON.parse(await readFile(saved,'utf8')).user.at(-1).text,'继续')
 })
 
@@ -152,16 +152,16 @@ test('在 Belay 原工作区的新会话接续，保留工作树和模型设置�
     assert.equal(writes[0][1],'project-a')
     assert.equal(writes[0][2].cwd,cwd)
     assert.deepEqual(writes[0][2].settings,original.settings)
-    assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),[...(askBranch?[branchPrompt]:[]),promptFor(id,saved)])
+    assert.deepEqual(writes.filter(x=>x[0]==='send').map(x=>x[2]),[...(askBranch?[branchPrompt]:[]),promptFor(id,saved,false,undefined,'接续原会话')])
     assert.equal(await invoke(),'duplicate')
     const body=await readFile(saved,'utf8')
     const file=path.join(dir,'rollout-test-'+reader+'.jsonl')
-    await writeFile(file,meta(reader,cwd)+(askBranch?user(branchPrompt):'')+turn(cwd,'next')+user(promptFor(id,saved))+
+    await writeFile(file,meta(reader,cwd)+(askBranch?user(branchPrompt):'')+turn(cwd,'next')+user(promptFor(id,saved,false,undefined,'接续原会话'))+
       record('response_item',{type:'custom_tool_call_output',output:body}))
     assert.equal(await cleanupReadBrief(home,reader,'belay'),'waiting')
     await appendFile(file,record('token_usage_record',{thread_id:reader,turn_id:'next'}))
     let receipt
-    assert.equal(await cleanupReadBrief(home,reader,'belay',value=>{receipt=value}),'removed')
+    assert.equal(await cleanupReadBrief(home,reader,'belay',value=>{receipt=value},0),'removed')
     assert.equal(receipt.readerTurn,'next')
     assert.equal(receipt.belayDigest,JSON.parse(await readFile(path.dirname(saved)+'/launch.lock')).digest)
     await assert.rejects(readFile(saved),{code:'ENOENT'})
@@ -220,7 +220,7 @@ test('Magpie 在 Belay 首次请求时从日志末尾监控，关闭或恢复原
     connect:()=>assert.fail('Belay 不能调用 CodexHost')})
   t.mock.timers.enable({apis:['Date','setInterval','setTimeout'],now:+date})
   const start=(belay,session=id)=>guard.onRequest({}, {agent:'belay',session,protocol:'responses',
-    options:{belay,providers:['pirten'],enabled:true,continueGoal:true,archiveOriginal:true}})
+    options:{belay,providers:['pirten'],enabled:true,handoffRetentionHours:0,continueGoal:true,archiveOriginal:true}})
   const tick=async ms=>{t.mock.timers.tick(ms);await guard.poll()}
   start(false);await appendFile(usage,line);await tick(4000)
   start(true);await tick(4000)
@@ -231,7 +231,7 @@ test('Magpie 在 Belay 首次请求时从日志末尾监控，关闭或恢复原
   assert.deepEqual(writes.map(x=>x[0]),['create','title','send'])
   start(true,reader)
   await writeFile(path.join(dir,'rollout-reader-'+reader+'.jsonl'),meta(reader,cwd)+turn(cwd,'handoff')+
-    user(promptFor(id,saved))+record('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
+    user(promptFor(id,saved,false,undefined,'接续原会话'))+record('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')})+
     record('token_usage_record',{thread_id:reader,turn_id:'handoff'}))
   await appendFile(usage,JSON.stringify({...row,status:200,upstream_status:200,session:reader,native_session:reader})+'\n')
   await tick(1000);await tick(1600)
@@ -292,7 +292,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     const monitor=()=>createGuard({home,usage,platform:'darwin',queue,belayConnect:async()=>api,
       verifyDelete:()=>reason!=='config-off',verifyIdle:()=>reason!=='idle-revoked',finish:()=>assert.fail('Belay 不能调用 CodexHost')})
     let guard=monitor()
-    const options={enabled:true,belay:true,providers:['pirten'],archiveOriginal:!delayed.includes(reason)&&reason!=='ok',askBranch:reason==='branch',
+    const options={enabled:true,belay:true,providers:['pirten'],handoffRetentionHours:0,archiveOriginal:!delayed.includes(reason)&&reason!=='ok',askBranch:reason==='branch',
       deleteBelayOriginal:!['default','disabled-at-launch'].includes(reason)}
     if(reason==='default')delete options.deleteBelayOriginal
     if(reason.startsWith('idle-'))options.belayIdleMinutes=5
@@ -335,7 +335,7 @@ test('Belay 只在独立授权并核实摘要、原失败轮次和接手回执�
     start(reader)
     const dest=path.join(dir,'rollout-test-'+reader+'.jsonl')
     await writeFile(dest,meta(reader,cwd)+(options.askBranch?user(branchPrompt):'')+turn(cwd,'handoff')+
-      user(promptFor(id,saved)+(reason==='changed-prompt'?'改了':''))+
+      user(promptFor(id,saved,false,undefined,'接续原会话')+(reason==='changed-prompt'?'改了':''))+
       record('response_item',{type:'custom_tool_call_output',output:await readFile(saved,'utf8')}))
     await success();await tick(guard,1000);await tick(guard,1600)
     assert.equal(await cleanupReadBrief(home,reader,'belay'),'waiting')
@@ -543,7 +543,7 @@ test('Belay 同编号的子任务请求不撤销主会话接续，用户恢复�
       const body=await readFile(saved,'utf8')
       assert.doesNotMatch(body,/subagent_notification|agent_path/)
       await writeFile(path.join(dir,'rollout-test-'+reader+'.jsonl'),meta(reader,cwd)+user(branchPrompt)+turn(cwd,'handoff')+
-        user(promptFor(id,saved))+record('response_item',{type:'custom_tool_call_output',output:body})+
+        user(promptFor(id,saved,false,undefined,'接续原会话'))+record('response_item',{type:'custom_tool_call_output',output:body})+
         record('token_usage_record',{thread_id:reader,turn_id:'handoff'}))
       await appendFile(usage,JSON.stringify({...row,session:reader,native_session:reader,status:200,upstream_status:200})+'\n')
       await tick(1000);await tick(1600)

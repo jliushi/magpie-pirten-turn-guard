@@ -19,6 +19,8 @@ function createContinuationEditor(panel, save) {
     }
     for (const input of switches) patch[input.id] = reset ? input.defaultChecked : input.checked
     for (const input of counts) patch[input.id] = number(input, reset ? input.defaultValue : input.value)
+    if (patch.retainHandoff === false) patch.handoffRetentionHours = 0
+    delete patch.retainHandoff
     return patch
   }
 
@@ -46,7 +48,7 @@ function createContinuationEditor(panel, save) {
     const children = '「Ada」见「…/children/agent.brief.json」'
     const expand = (text, values) => text.replace(/\{([a-z]+)\}/g, (token, name) =>
       Object.hasOwn(values, name) ? values[name] : token)
-    find('main-preview').textContent = '【Pirten 自动接续 示例会话】' +
+    find('main-preview').textContent = '接续订单管理\n【Pirten 自动接续 示例会话】' +
       (main.includes('{brief}') ? '' : '请用 UTF-8 读取「' + brief + '」。\n') +
       expand(main, {...common, brief, cwd: 'D:\\project', branch: 'main', turn: '示例轮次', time: '2027-01-01T10:00:00Z'})
     find('child-preview').textContent = '【Pirten 子代理接续】' +
@@ -66,8 +68,15 @@ function createContinuationEditor(panel, save) {
           item.checked = Array.isArray(options[group]) ? options[group].includes(item.value) : item.defaultChecked
         }
       }
-      for (const item of switches) item.checked = options[item.id] !== false
+      for (const item of switches) item.checked = item.defaultChecked ? options[item.id] !== false : options[item.id] === true
       for (const item of counts) item.value = String(number(item, options[item.id]))
+      const retention = find('retainHandoff')
+      if (retention) {
+        const hours = find('handoffRetentionHours')
+        retention.checked = options.handoffRetentionHours !== 0
+        hours.disabled = !retention.checked
+        if (hours.disabled) hours.value = hours.defaultValue
+      }
       for (const item of prompts) {
         const value = options[item.id]
         item.value = typeof value === 'string' && value.length <= item.maxLength && value.trim()

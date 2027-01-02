@@ -1954,17 +1954,20 @@ def main(saved, model, prompt, question=None):
         return BUSY
     if not UUID.fullmatch(sid) or saved.name != "brief.json" or saved.parents[1].name != "pirten-handoff":
         return BUSY
-    direct = prompt.startswith("【星驰 自动接续 " + sid + "】")
-    if (not direct and not prompt.startswith("【Pirten 自动接续 " + sid + "】")) or any(c in prompt for c in "\r\n\x00"):
+    if any(c in prompt for c in "\r\n\x00"):
         return BUSY
     if question is not None and question != "查询当前git分支":
         return BUSY
     brief = json.loads(saved.read_text(encoding="utf-8"))
-    if brief["source"] != sid or direct != bool(brief.get("directProvider")):
+    title = brief.get("handoffTitle")
+    xingchi = bool(brief.get("xingchiProvider"))
+    tag = "【星驰 自动接续 " if xingchi else "【Pirten 自动接续 "
+    prefix = (title + " " if title else "") + tag + sid + "】"
+    if brief["source"] != sid or not prompt.startswith(prefix):
         return BUSY
-    # A direct handoff can only open the exact thread already prepared by Codex.
+    # A Xingchi handoff can only open the exact thread already prepared by Codex.
     successor = os.environ.get("PIRTEN_GUARD_SUCCESSOR")
-    if direct and (not successor or question or brief["directProvider"] != os.environ.get("PIRTEN_GUARD_PROVIDER")):
+    if xingchi and (not successor or question or brief["xingchiProvider"] != os.environ.get("PIRTEN_GUARD_PROVIDER")):
         return BUSY
     locks = saved.parents[2] / "thread-writer-locks"
     rollout = source_rollout(saved.parents[2], sid)
@@ -2038,7 +2041,7 @@ def main(saved, model, prompt, question=None):
             except ConsoleError as exc:
                 return io_failure(exc.stage, exc.code, before_input=True)
             # A draft taller than the window reads as unfocused or unknown.
-            if not direct and (reason == NOT_EMPTY or (reason in (NOT_FOCUSED, LAYOUT) and draft_block(screen(), verified=True))):
+            if not xingchi and (reason == NOT_EMPTY or (reason in (NOT_FOCUSED, LAYOUT) and draft_block(screen(), verified=True))):
                 status = carry_draft(pid, locks, model, successor, still_current, sid, daemon=daemon, brief=brief,
                                      cut_file=saved.with_name("draft.cut"))
                 if status == NOT_EMPTY:
