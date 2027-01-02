@@ -1,6 +1,6 @@
 {
-  "name": "magpie-pirten-turn-guard",
-  "version": "1.18.1",
+  "name": "magpie-pirten-turn-guard-codexhost",
+  "version": "1.8.10-codexhost.7",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -23,12 +23,7 @@
   },
   "files": [
     "pirten.hooks.mjs",
-    "worker-tools.mjs",
-    "workers.mjs",
-    "worker-session.mjs",
-    "worker-gateway.mjs",
     "privacy.middleware.mjs",
-    "images.mjs",
     "handoff.mjs",
     "launch.mjs",
     "codexhost.mjs",
@@ -68,7 +63,13 @@
     "group.mjs",
     "monitor.mjs",
     "orca.mjs",
-    "windows-archive.mjs"
+    "windows-archive.mjs",
+    "worker-tools.mjs",
+    "workers.mjs",
+    "worker-session.mjs",
+    "worker-gateway.mjs",
+    "images.mjs",
+    "desktop-review.mjs"
   ],
   "magpie": {
     "name": "Pirten百轮守护",
@@ -163,5 +164,6 @@
   },
   "bin": {
     "codex-guard": "./bin/codex-guard"
-  }
+  },
+  "upstreamVersion": "1.18.1"
 }

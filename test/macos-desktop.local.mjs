@@ -7,7 +7,9 @@ import {setTimeout as sleep} from 'node:timers/promises'
 import {macCodex,createMacDesktop} from '../desktop.mjs'
 import {createOrca} from '../orca.mjs'
 import {appServer,withServer} from '../successor.mjs'
-import {candidate,findRollout,readHandoff,branchPrompt} from '../handoff.mjs'
+import {candidate,findRollout,readHandoff,branchPrompt,handoffTag} from '../handoff.mjs'
+import {checkDesktopArchive} from '../desktop-review.mjs'
+import {fileURLToPath} from 'node:url'
 import {createGuard,archiveQueue} from '../pirten.hooks.mjs'
 import {lookupThread} from '../belay-sync.mjs'
 import {pauseUsage} from '../usage.mjs'
@@ -147,7 +149,8 @@ try {
     const log=path.join(root,'usage.jsonl'),config=path.join(root,'plugins.json')
     options={desktop:!orca,orca,enabled:true,providers:['pirten'],delaySeconds:1,askBranch:true,archiveOriginal:true}
     if (onlyBackground) Object.assign(options,{deliveryMode:'background',handoffPrompt:'按最新要求继续 {provider}，读 {brief}'})
-    await writeFile(config,JSON.stringify(options));await writeFile(log,'')
+    const saveOptions=()=>writeFile(config,JSON.stringify({plugins:[{spec:fileURLToPath(new URL('../',import.meta.url)),options}]}))
+    await saveOptions();await writeFile(log,'')
     queue=archiveQueue(home,config)
     let published
     const statusPublisher=(_home,_watching,state)=>()=>{published=state.manual}
@@ -162,7 +165,7 @@ try {
       assert.equal(published.choices.length,1)
       assert.equal(published.choices[0].suffix,source.slice(-6))
       options.manualHandoff={key:published.choices[0].key,at:Date.now()}
-      await writeFile(config,JSON.stringify(options))
+      await saveOptions()
     } else {
       await guard.start(options)
       await appendFile(log,JSON.stringify(usage)+'\n');await guard.poll()
@@ -183,7 +186,8 @@ try {
     assert.deepEqual(pictures[1],[])
     assert.deepEqual(pictures[2],pictures[0])
   }
-  assert.ok(requests[orca?1:2]?.startsWith('【Pirten 自动接续 '+source+'】'))
+  assert.equal(requests[orca?1:2]?.match(handoffTag)?.[1],source)
+  assert.equal(requests[orca?1:2]?.includes('desktopArchive'),!orca)
   assert.equal(requests.length,orca?3:4)
   if(native){
     guard.dispose();guard=boot();await guard.init()
@@ -197,6 +201,11 @@ try {
     assert.equal(pending.reader,reader)
     assert.equal(pending.source,source)
     assert.equal(pending.desktop.briefDigest,pending.digest)
+    if (!orca) {
+      assert.equal((await checkDesktopArchive(home,source,[source],queue,macDesktop)).status,'hold')
+      assert.equal((await checkDesktopArchive(home,reader,[source],queue,macDesktop)).status,'native-ready')
+      assert.equal((await queue.pending()).length,1)
+    }
   }
   assert.equal((await lookupThread(home,source)).archived,0)
   await original.close();original=undefined

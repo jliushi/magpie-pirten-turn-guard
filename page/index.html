@@ -140,7 +140,7 @@
         </label>
         <small id="archive-note">仅处理开启后的新接续。确认新对话已接手，且旧对话空闲后再归档。可从 Codex 的已归档列表恢复。</small>
         <small class="windows">仅限 Codex 桌面端。旧对话仍被占用时会暂时留在侧栏。</small>
-      <p class="mac">CodexHost 会等待原对话的后台命令退出。若只剩已核实的临时目录占位进程，最终接手对话完成并连续空闲 5 分钟后可归档。</p>
+      <p class="mac">Codex 桌面端会把旧命令交给新对话逐项判断。需要的任务继续运行，确认不再需要后才可随旧对话归档。桌面端和 CodexHost 都会在接手完成并连续空闲 5 分钟后复核占位任务，不按静默时长结束编译。</p>
         <label class="mac">
           <span>子代理中断后通知主会话补派</span>
           <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">

@@ -41,7 +41,7 @@ export function handoffDelay(ended, seconds, now = Date.now()) {
 }
 
 function clientOf(ticket){
-  return ticket.belay?'belay':ticket.desktop?.originator==='orca_desktop'?'orca':ticket.desktop?'desktop':'codexhost'
+  return ticket.belay?'belay':ticket.desktop?.originator==='orca_desktop' && !ticket.desktop.adopted?'orca':ticket.desktop?'desktop':'codexhost'
 }
 
 // 归档和删除各自核对已验证的接手回执。单独的 launch.lock 不能授权这两项操作。
@@ -125,7 +125,8 @@ export function archiveQueue(home, config = path.join(magpieConfigDir(), 'plugin
       const {sourceFile,originator,modelProvider,model,kind,briefDigest}=ticket.desktop
       if (briefDigest!==digest) throw new Error('desktop-receipt')
       record.desktop={sourceFile,originator,modelProvider,model,kind,briefDigest}
-      if (originator==='orca_desktop') {
+      if (ticket.desktop.adopted===true) record.desktop.adopted=true
+      else if (originator==='orca_desktop') {
         const {orcaSource,orcaReader}=ticket.desktop
         Object.assign(record.desktop,{orcaSource,orcaReader})
       }
@@ -200,7 +201,17 @@ export function archiveQueue(home, config = path.join(magpieConfigDir(), 'plugin
       return false
     }
   }
-  return {save,pending,claim,awaiting,forget,remember:ticket=>save(ticket,true),current}
+  // 接手对话只查询自己那一条已确认的记录。不扫描、认领或删除任何等待项。
+  async function desktopRecord(source,reader) {
+    if (!sessionId.test(source) || !sessionId.test(reader)) return
+    const record=await read(file(source,false))
+    if (record.source!==source || record.reader!==reader || clientOf(record)!=='desktop' ||
+        !record.desktop || !await valid(record)) return
+    const plugin=configuredPlugin(config),options=plugin?.options
+    if (plugin && !plugin.off && !plugin.disabled && options?.enabled && options.desktop && options.archiveOriginal &&
+        selectedProviders(options).has(record.provider) && current(record)) return record
+  }
+  return {save,pending,claim,awaiting,forget,remember:ticket=>save(ticket,true),current,desktopRecord}
 }
 
 // 等待期间即使没有新请求，也要以本机插件当前的显式授权为准。
@@ -349,7 +360,7 @@ export function createGuard({ home, usage, platform, launch, finish = finishHand
         ticket.goal ? settings.continueGoal : ticket.archive && settings.archiveOriginal)
     if (!ticket.goal && (ticket.archive || ticket.belay)) {
       // 20 分钟只限制取得收据的时间，收到后可以在本地等待命令退出。
-      if (durable && queue && !ticket.belay && !ticket.desktop && ticket.runningCommands?.length) {
+      if (durable && queue && !ticket.belay && (clientOf(ticket)==='desktop' || !ticket.desktop && ticket.runningCommands?.length)) {
         ticket.onArchiveWait=status=>archiveStatus(ticket,status)
         ticket.allowIdleClose=()=>active() && !!pendingRecord && queue.current(pendingRecord)
       }

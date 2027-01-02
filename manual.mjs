@@ -28,7 +28,16 @@ export async function manualCandidates(home,usage,settings,now=Date.now(),runHos
           result.group && (!settings.groupHandoff || result.group.blocked) ||
           result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
       const {turn,brief,surface:client}=result
-      if (client==='orca' && !await (settings.orcaClient || createOrca(home)).sourceFor(result,file)) continue
+      if (client==='orca') {
+        try {
+          if (!await (settings.orcaClient || createOrca(home)).sourceFor(result,file)) continue
+        } catch (error) {
+          // Orca 退出时本机 SQLite 可能无法只读打开。其余客户端仍须列出可补接的会话。
+          if (error.code!==1 && error.code!=='ENOENT') throw error
+          console.warn('[pirten-handoff]',id.slice(0,8),'orca-binding-unavailable')
+          continue
+        }
+      }
       const branch=locked && await stoppedHostBranch(home,result,ended,runHost)
       if (locked && !branch) continue
       const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd,...(branch?[branch.key]:[])]))

@@ -21,7 +21,7 @@ export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-
   'subagent-loop-guard', 'run-stopped',
   'handoff-started', 'handoff-stopped', 'handoff-unconfirmed', 'client-unavailable',
   'group-preparing', 'group-confirming', 'group-resumed', 'group-check-needed',
-  'archive-waiting-commands', 'archive-waiting-reader', 'archive-idle-countdown', 'desktop-waiting-writer', 'archive-skipped', 'archive-unconfirmed',
+  'archive-waiting-commands', 'archive-waiting-reader', 'archive-idle-countdown', 'desktop-waiting-writer', 'desktop-waiting-reader', 'archive-skipped', 'archive-unconfirmed',
   'codexhost-archived', 'desktop-archived', 'orca-archived', 'belay-delete-waiting', 'belay-delete-waiting-host',
   'belay-delete-skipped', 'belay-delete-unconfirmed', 'belay-source-gone', 'belay-deleted',
   'belay-codex-archived', 'belay-codex-skipped', 'belay-codex-unconfirmed', 'belay-codex-unavailable',
@@ -58,7 +58,7 @@ export async function clearNotice(home, source, statuses, kind) {
   await rm(file, {force: true})
 }
 
-export async function readNotices(home, now = Date.now()) {
+export async function readNotices(home, now = Date.now(), lookupArchive) {
   let names
   try { names = await readdir(noticeFolder(home)) } catch (error) {
     if (error.code === 'ENOENT') return []
@@ -72,7 +72,15 @@ export async function readNotices(home, now = Date.now()) {
     if (now - notice.at > noticeAge) await rm(file, {force: true})
     else found.push(notice)
   }
-  return found.sort((a, b) => b.at - a.at)
+  found.sort((a, b) => b.at - a.at)
+  // 等待写锁期间用户可能已从客户端归档。只核对面板展示的原会话，不改历史、时间或派发状态。
+  if (lookupArchive) for (const item of found.slice(0,8)) {
+    if (item.kind!=='archive' || item.source!==item.thread ||
+        !['archive-skipped','archive-unconfirmed'].includes(item.status)) continue
+    const row=await lookupArchive(home,item.thread).catch(()=>undefined)
+    item.done=row?.id===item.thread && row.archived===1
+  }
+  return found
 }
 
 const workers = new Map()
@@ -107,7 +115,7 @@ export async function publish({watching, stop, client, delivery, reviewAvailable
   }
 }
 
-export function startStatus(home, watching, observed, readHistory) {
+export function startStatus(home, watching, observed, readHistory, lookupArchive) {
   let pending, writing, failed
   async function refresh() {
     pending = true
@@ -117,7 +125,7 @@ export function startStatus(home, watching, observed, readHistory) {
       while (pending) {
         pending = false
         const stop = await readStop(home).catch(() => null)
-        const notices = await readNotices(home).catch(() => undefined)
+        const notices = await readNotices(home, Date.now(), lookupArchive).catch(() => undefined)
         const history = await readHistory?.().catch(() => undefined)
         await publish({watching: watching(), stop, notices, history, ...observed})
         failed = false

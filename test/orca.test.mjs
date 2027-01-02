@@ -145,6 +145,8 @@ test('常驻监听与手动入口共用同一失败轮次，未读摘要前重�
   await appendFile(usage,JSON.stringify({...f.row,t:at})+'\n')
   const choices=await manualCandidates(home,usage,settings)
   assert.equal(choices[0]?.choice.client,'orca')
+  const offline={async sourceFor(){throw Object.assign(Error('SQLite unavailable'),{code:1})}}
+  assert.deepEqual(await manualCandidates(home,usage,{...settings,orcaClient:offline}),[])
   assert.equal((await manualCandidates(home,usage,{...settings,orca:false})).length,0)
   await guard.poll()
   await ready(async()=>!!(await queue.awaiting()).length)

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {mkdir,mkdtemp,readFile,writeFile,rm,realpath,appendFile} from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import {candidate,readHandoff,cleanupReadBrief,branchPrompt,promptFor,surfaceFile} from '../handoff.mjs'
+import {execFileSync} from 'node:child_process'
+import {candidate,readHandoff,cleanupReadBrief,branchPrompt,promptFor,surfaceFile,desktopWriter} from '../handoff.mjs'
 import {launchDesktop,transfer,watchMacRuns} from '../launch.mjs'
 import {archiveQueue,createGuard,followUsage} from '../pirten.hooks.mjs'
 import {createMacDesktop,openMacThread} from '../desktop.mjs'
@@ -234,10 +235,78 @@ test('Mac 只向指定的桌面应用传入已校验的线程链接，慢启动�
   assert.equal(calls[0][2].shell,false)
 })
 
-test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁释放后归档一次', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
-  const {home,file,dest,saved,response}=await fixture(t)
+test('Orca 创建的会话只有同一桌面进程持有写锁且正在写入该记录才可改道',{skip:process.platform==='win32'},async t=>{
+  const {home,file}=await fixture(t,{originator:'orca_desktop'})
+  const lock=path.join(home,'thread-writer-locks',id+'.lock')
+  await mkdir(path.dirname(lock));await writeFile(lock,'')
+  const {lstat}=await import('node:fs/promises')
+  const fd=async f=>{const s=await lstat(f);return ['f4','au','D0x'+s.dev.toString(16),'i'+s.ino].join('\n')+'\n'}
+  const held=await fd(lock),writing=await fd(file)
+  const app='/Applications/ChatGPT.app/Contents/'
+  const cli=app+'Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'
+  const owner=async (list,exe=cli,parent=app+'Frameworks/Codex Helper')=>desktopWriter(home,id,file,Date.now()+5000,
+    async (command,args)=>({stdout:command.endsWith('lsof')?list:args.includes('123')?'44 '+exe+'\n':parent+'\n'}))
+  const valid='p123\n'+held+writing
+  assert.ok(await owner(valid))
+  for(const bad of ['p123\n'+held,'p123\n'+held+'p124\n'+writing,valid+'p456\n'+held,valid.replaceAll('au','ar')])
+    assert.ok(!await owner(bad))
+  assert.ok(!await owner(valid,'/tmp/codex'))
+  assert.ok(!await owner(valid,cli,'/usr/bin/python3'))
+  assert.ok(!await desktopWriter(home,id,file,+date-86400000,async()=>({stdout:valid})))
+  const route={...request,orca:true,desktopWriter:async()=>'verified'}
+  assert.equal(await readHandoff(home,file,{...route,desktop:false}),undefined)
+  let checks=0
+  const status=await transfer(home,{...route,desktopWriter:async()=>++checks===1?'first':'changed',
+    macDesktop:{start:()=>assert.fail('已换写入方，不能启动')}})
+  assert.equal(status,'continued')
+})
+
+test('Orca 工作树转到桌面主目录只认可同仓库和失败轮次确认的新目录',{skip:process.platform==='win32'},async t=>{
+  const {home,file,log}=await fixture(t,{originator:'orca_desktop'})
+  const work=path.join(home,'linked'),other=path.join(home,'other')
+  const git=(...args)=>execFileSync('git',['-C',home,...args],{stdio:'pipe'})
+  git('init','-q');git('-c','user.name=Test','-c','user.email=test@example.invalid','-c','commit.gpgsign=false','-c','core.hooksPath=/dev/null','commit','--allow-empty','-m','fixture')
+  git('-c','core.hooksPath=/dev/null','worktree','add','--detach',work)
+  git('init','-q',other)
+  const route={...request,orca:true,desktopWriter:async()=>'verified'}
+  const write=async (cwd,settings=cwd)=>{
+    const events=log.trim().split('\n').map(raw=>JSON.parse(raw))
+    events[0].payload.cwd=work
+    events[2].payload.cwd=cwd
+    if(settings) events.splice(3,0,{type:'event_msg',payload:{type:'thread_settings_applied',thread_id:id,thread_settings:{model,cwd:settings}},timestamp:date})
+    await writeFile(file,events.map(e=>JSON.stringify(e)+'\n').join(''))
+  }
+  await write(home)
+  const hit=await readHandoff(home,file,route)
+  assert.equal(hit?.surface,'desktop');assert.equal(hit.brief.cwd,home)
+  assert.equal(await readHandoff(home,file,{...route,desktopWriter:async()=>undefined}),undefined)
+  for(const args of [[other],[home,work],[home,null],[path.join(home,'sessions')]]){
+    await write(...args);assert.equal(await readHandoff(home,file,route),undefined)
+  }
+})
+
+test('Orca 单个问题仅接受同轮原样引用并选择了明确选项的用户答复',async t=>{
+  const {home,file,log}=await fixture(t,{originator:'orca_desktop'})
+  const route={...request,orca:true,desktopWriter:async()=>'verified'}
+  const ask=(id,n=1)=>line('response_item',{type:'function_call',name:'request_user_input_async',call_id:id,
+    arguments:JSON.stringify({questions:Array(n).fill({title:'是否测试？',options:['仅做离线检查','开始测试']})})})
+  const reply=user('> 是否测试？\n\n仅做离线检查')
+  const check=async inserted=>{
+    await writeFile(file,log.replace(user('继续当前任务'),user('继续当前任务')+inserted))
+    return readHandoff(home,file,route)
+  }
+  const ok=await check(ask('a')+reply)
+  assert.ok(ok);assert.match(ok.brief.user.at(-1).text,/仅做离线检查/)
+  for(const input of [ask('a'),ask('a',2)+reply,ask('a')+ask('b')+reply,ask('a')+user('> 别的问题\n\n仅做离线检查'),
+    ask('a')+user('> 是否测试？\n\n不确定'),ask('a')+reply+ask('b')])assert.equal(await check(input),undefined)
+})
+
+for(const migrated of [false,true])
+test((migrated?'Orca 转到桌面后':'Mac 桌面端')+'核实来源、交接回执和接手轮次，等待写入锁释放后归档一次', {skip: process.platform === 'win32' && 'requires POSIX owner and mode checks'}, async t=>{
+  const originator=migrated?'orca_desktop':'Codex Desktop'
+  const {home,file,dest,saved,response}=await fixture(t,{originator})
   const opened=[],archived=[],queued=[]
-  const source={id,source:'vscode',originator:'Codex Desktop',modelProvider:'openai',threadSource:'user',cwd:home,model,path:file,projectId:'project'}
+  const source={id,source:'vscode',originator,modelProvider:'openai',threadSource:'user',cwd:home,model,path:file,projectId:'project'}
   const child={...source,id:reader,originator:'pirten_guard',path:dest}
   const state={archived:false,readerStatus:'completed',pending:[]}
   const api=async(_cmd,_env,run)=>run({call:async(method,p)=>{
@@ -266,7 +335,8 @@ test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁�
   const lookup=async()=>({id,cwd:home,rollout_path:file,source:'vscode',originator:source.originator,thread_source:'user',archived:+state.archived,is_pinned:0})
   const desktop=createMacDesktop(home,{codex:['test'],server:api,lookup,open:async thread=>{opened.push(thread);await response();queued.splice(0)},pause:async()=>{}})
   let ticket,proof
-  const invoke=()=>transfer(home,{...request,askBranch:true,macDesktop:desktop,onHandoff:t=>{ticket=t}},()=>assert.fail('不应调用 CodexHost'))
+  const invoke=()=>transfer(home,{...request,askBranch:true,macDesktop:desktop,onHandoff:t=>{ticket=t},
+    desktopWriter:async()=>{assert.ok(migrated);return 'verified'}},()=>assert.fail('不应调用 CodexHost'))
   assert.equal(await invoke(),'desktop');assert.deepEqual(opened,[reader]);assert.equal(ticket.reader,reader)
   assert.equal(await invoke(),'duplicate')
   assert.equal(await cleanupReadBrief(home,reader,'desktop',r=>{proof=r}),'retained')
@@ -290,7 +360,8 @@ test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁�
   let waiting
   ticket.waitForCommands=async reason=>{
     assert.equal(reason,'desktop');assert.deepEqual(archived,[])
-    await queue.save(ticket);[waiting]=await queue.pending();assert.ok(waiting?.desktop);await rm(lock)
+    await queue.save(ticket);[waiting]=await queue.pending();assert.ok(waiting?.desktop)
+    assert.equal(!!waiting.desktop.adopted,migrated);await rm(lock)
   }
   ticket.claimArchive=()=>queue.claim(waiting)
   assert.equal(await desktop.archive(ticket,()=>true),'desktop-archived')
@@ -406,4 +477,160 @@ test('Mac 桌面端只带已发送的图片，拒图时不发送，摘要不写�
   assert.equal(result.brief.omittedImages,2);assert.ok(!JSON.stringify(result.brief).includes('base64'))
   await writeFile(file,body.replace(err,'只收文本。'+err))
   assert.equal((await read()).turn.attachments,undefined)
+})
+
+// 桌面接手者只收到安全的任务线索。输出没有原脚本、环境变量或可误用的系统 PID。
+function desktopPending(log,kind='build'){
+  const script=kind==='holder' ? "python3 -u -c '\nimport tempfile\nwith tempfile.TemporaryDirectory(prefix=\"check.\",dir=\"/private/tmp\") as d:\n    print(\"output=\"+d)\n    input()\n'" :
+    'SENSITIVE_EXAMPLE=never-copy ./gradlew :hosts:sample:assembleDebugAndroidTest'
+  const body=line('response_item',{type:'custom_tool_call',name:'exec',call_id:'job',
+    input:'await tools.exec_command({cmd:'+String.fromCharCode(96)+script+String.fromCharCode(96)+',tty:true})'})+
+    line('response_item',{type:'custom_tool_call_output',call_id:'job',output:[{type:'input_text',
+      text:JSON.stringify({session_id:17,output:kind==='holder'?'output=/private/tmp/check.abcdefgh\r\n':''})}]})+
+    line('world_state',{full:true,state:{command_sessions:{sessions:{17:{session_id:17,status:'Running',in_use:false}}}}})+
+    line('response_item',{type:'message',role:'developer',content:[{type:'input_text',text:'<command_sessions>running 17</command_sessions>'}]})
+  const split=log.trimEnd().lastIndexOf('\n')+1
+  return log.slice(0,split)+body+log.slice(split)
+}
+
+test('Mac 桌面摘要交给接手者判断旧任务，限已开启归档的桌面端且兼容自定义提示',async t=>{
+  for(const archive of [true,false]){
+    const {file,log,home,saved}=await fixture(t)
+    await writeFile(file,desktopPending(log))
+    let prompt,brief
+    const macDesktop={start:async(_r,_f,text)=>{
+      prompt=text;brief=JSON.parse(await readFile(saved,'utf8'));return 'desktop-unconfirmed'
+    }}
+    const {continuation}=await import('../config.mjs')
+    await transfer(home,{...request,macDesktop,archiveOriginal:archive,preferences:continuation({handoffPrompt:'接着做 {brief}'})})
+    assert.match(prompt,/接着做/)
+    if(!archive){assert.equal(brief.desktopArchive,undefined);assert.doesNotMatch(prompt,/desktopArchive/);continue}
+    assert.match(prompt,/desktopArchive/)
+    assert.equal(brief.desktopArchive.source,id)
+    assert.equal(brief.desktopArchive.commands[0].session,'17')
+    assert.match(brief.desktopArchive.commands[0].kind,/Gradle/)
+    assert.doesNotMatch(JSON.stringify(brief.desktopArchive),/never-copy|SENSITIVE_EXAMPLE/)
+    assert.match(brief.desktopArchive.check,/desktop-review\.mjs/)
+    assert.match(brief.desktopArchive.rules,/继续等待/)
+    assert.match(brief.desktopArchive.rules,/不需要/)
+  }
+})
+
+async function idleDesktop(t,kind='build'){
+  const {home,file,dest,saved,log}=await fixture(t)
+  const folder=path.dirname(saved),digest='a'.repeat(64)
+  await mkdir(folder,{recursive:true})
+  await mkdir(path.dirname(surfaceFile(home,reader)),{recursive:true})
+  await writeFile(path.join(folder,'launch.lock'),JSON.stringify({reader,digest}),{mode:0o600})
+  await writeFile(surfaceFile(home,reader),JSON.stringify({source:id,surface:'desktop'}))
+  await writeFile(file,desktopPending(log,kind))
+  const result=await readHandoff(home,file,request)
+  const end=line('event_msg',{type:'task_complete',turn_id:'next'})
+  const reading=line('session_meta',{id:reader,source:'vscode',originator:'pirten_guard',cwd:home,model_provider:'openai'})+
+    line('event_msg',{type:'task_started',turn_id:'next'})+line('token_usage_record',{thread_id:reader,turn_id:'next'})
+  await writeFile(dest,reading+end)
+  const state={time:0,active:true,lock:true,queue:[],goal:null,child:'completed',archived:false,claims:0,calls:[],reports:[],owner:true,pauses:0}
+  const common={cwd:home,source:'vscode',threadSource:'user',model,modelProvider:'openai'}
+  const server=async(_bin,_env,run,shared)=>run({call:async(method,p)=>{
+    const old=p.threadId===id
+    if(method==='thread/read')return {thread:{...common,id:p.threadId,originator:old?'Codex Desktop':'pirten_guard',path:old?file:dest}}
+    if(method==='thread/turns/list')return {data:[old?{id:'old',status:'failed',error:{message:err}}:{id:'next',status:state.child}]}
+    if(method==='thread/queue/list')return {data:state.queue}
+    if(method==='thread/goal/get')return {goal:state.goal}
+    if(method==='thread/loaded/list')return {data:shared && state.owner?[id]:[]}
+    if(method==='thread/backgroundTerminals/list')return {data:state.terminals??[{processId:'17'}]}
+    if(method==='thread/archive'){
+      assert.equal(p.threadId,id);assert.equal(!!shared,state.lock);state.calls.push(state.time);state.archived=true;return {}
+    }
+    throw Error('unexpected method '+method)
+  }})
+  const ticket={archive:true,source:id,reader,sourceTurn:'old',readerTurn:'next',cwd:home,provider:'pirten',
+    sourceBytes:result.version.size,sourceMtime:result.version.mtimeMs,sourceDigest:result.sourceDigest,
+    runningCommands:result.runningCommands,desktop:{model,originator:'Codex Desktop',modelProvider:'openai',sourceFile:file,briefDigest:digest},
+    allowIdleClose:()=>state.active,onArchiveWait:s=>state.reports.push(s),claimArchive:async()=>++state.claims===1,
+    waitForCommands:async()=>{state.time+=30000;state.pauses++;await state.tick?.();if(state.pauses>15)state.active=false}}
+  const desktop=createMacDesktop(home,{codex:['mock'],server,locked:k=>k===id && state.lock,now:()=>state.time,
+    lookup:async()=>({id,cwd:home,source:'vscode',originator:'Codex Desktop',rollout_path:file,
+      archived:+state.archived,is_pinned:state.pinned?1:0})})
+  return {state,desktop,ticket,home,file,dest,reading,end,active:()=>state.active}
+}
+
+test('桌面接手者复核归档仅限原轮次，未决命令须逐一明确决定，复核不改变会话',async t=>{
+  const {state,desktop,ticket,active,file}=await idleDesktop(t)
+  const check=(ids=[])=>desktop.review(ticket,active,ids)
+  const waiting=await check()
+  assert.deepEqual(waiting.remaining,['17'])
+  assert.equal(waiting.status,'wait')
+  assert.equal((await check(['17'])).status,'native-ready')
+  assert.equal((await check(['17','18'])).status,'wait')
+  for(const [key,value] of [['pinned',true],['queue',[{}]],['goal',{}],['child','failed'],['active',false]]){
+    const before=state[key];state[key]=value
+    assert.notEqual((await check(['17'])).status,'native-ready',key)
+    state[key]=before
+  }
+  await appendFile(file,user('手动接管'))
+  assert.notEqual((await check(['17'])).status,'native-ready')
+  assert.deepEqual(state.calls,[]);assert.equal(state.claims,0)
+})
+
+test('桌面端读取简写编号，遇到未列出或使用中的终端即使给出放弃编号也不能归档',async t=>{
+  const {desktopArchiveNote}=await import('../desktop-review.mjs')
+  const {home,file,log}=await fixture(t)
+  const raw=desktopPending(log).replace('"text":"{\\"session_id\\":17','"text":"{\\"session\\":17')
+  await writeFile(file,raw)
+  assert.equal((await desktopArchiveNote(home,file,id,['17'])).commands[0].kind,'Gradle 构建')
+  for (const extra of [{17:{session_id:17,status:'Running',in_use:true}},
+      {22:{session_id:22,status:'Running',in_use:false}}]) {
+    const fx=await idleDesktop(t)
+    const text=await readFile(fx.file,'utf8'),before=text.trimEnd().lastIndexOf('\n')+1
+    await writeFile(fx.file,text.slice(0,before)+line('world_state',{state:{command_sessions:{sessions:extra}}})+text.slice(before))
+    const r=await readHandoff(fx.home,fx.file,request)
+    Object.assign(fx.ticket,{sourceBytes:r.version.size,sourceMtime:r.version.mtimeMs,sourceDigest:r.sourceDigest})
+    assert.equal((await fx.desktop.review(fx.ticket,fx.active,['17'])).status,'hold')
+  }
+})
+
+test('复核绑定唯一接手者和配置，调用参数不得伪造、重复或在中途失效',async t=>{
+  const {checkDesktopArchive}=await import('../desktop-review.mjs')
+  const {home,desktop,ticket,state}=await idleDesktop(t)
+  let changed=false
+  const queue={current:()=>!changed,desktopRecord:async(source,caller)=>source===id && caller===reader?ticket:undefined}
+  const check=(args,caller=reader)=>checkDesktopArchive(home,caller,args,queue,desktop)
+  assert.equal((await check([id])).status,'wait')
+  assert.equal((await check([id,'--unneeded','17'])).threadId,id)
+  for(const bad of [[id,'--unneeded','17','17'],[id,'--unneeded'],[id,'17'],['../'+id]]) {
+    assert.equal((await check(bad)).status,'hold')
+  }
+  assert.equal((await check([id],reader.slice(0,-1)+'3')).status,'hold')
+  changed=true
+  assert.equal((await check([id,'--unneeded','17'])).status,'hold')
+  assert.equal(state.claims,0)
+})
+
+test('桌面端 5 分钟只放行已证实的占位或已无写入方的残留记录，活跃编译不按时长终止',async t=>{
+  for(const mode of ['holder','build','unlocked','busy','stop','new-command','changed','no-owner','pending','restart','reader-job','natural']){
+    const fx=await idleDesktop(t,mode==='build'||mode==='natural'||mode==='unlocked'?'build':'holder')
+    const {desktop,ticket,state,file,dest,active,reading,end}=fx
+    if(mode==='unlocked')state.lock=false
+    if(mode==='busy')state.child='inProgress'
+    if(mode==='pending')state.queue=[{}]
+    if(mode==='new-command')state.terminals=[{processId:'17'},{processId:'33'}]
+    if(mode==='no-owner')state.owner=false
+    if(mode==='reader-job')await writeFile(dest,reading+line('world_state',{state:{command_sessions:{sessions:{22:{session_id:22,status:'Running'}}}}})+end)
+    state.tick=async()=>{
+      if(mode==='stop' && state.pauses===11)state.active=false
+      if(mode==='changed' && state.pauses===10)await appendFile(file,user('不要关闭'))
+      if(mode==='restart' && state.pauses===8)await appendFile(dest,'\n')
+      if(mode==='natural' && state.pauses===3){
+        await appendFile(file,line('event_msg',{type:'item_completed',turn_id:'old',item:{type:'CommandExecution',process_id:'17',status:'failed',exit_code:143}}))
+        state.lock=false
+      }
+    }
+    const status=await desktop.archive(ticket,active)
+    if(['holder','unlocked','natural'].includes(mode)){
+      assert.equal(status,'desktop-archived',mode)
+      assert.equal(state.calls.length,1);assert.equal(state.claims,1)
+      assert.equal(state.calls[0],mode==='natural'?90000:330000,mode)
+    } else {assert.deepEqual(state.calls,[],mode);assert.equal(state.claims,0,mode)}
+  }
 })

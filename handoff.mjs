@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto'
 import { copyFile, lstat, mkdir, open as openFile, readFile, readdir, rename, rm, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
+import { execFile } from 'node:child_process'
 import path from 'node:path'
 import * as zlib from 'node:zlib'
 import { expireInputImages, isImagePath, saveImage } from './images.mjs'
@@ -89,6 +90,57 @@ export function sessionSurface(meta, id, mac = false) {
 
 export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
+
+// 从 Orca 转到 Codex 后 session_meta 仍记着创建者。只接受在失败前已取得写锁、
+// 同时写入这份记录的桌面应用子进程。未运行 Orca、同名进程或只读查看都不是接管证据。
+const runLocal = promisify(execFile)
+export async function desktopWriter(home,id,file,ended,run=runLocal) {
+  if ((process.platform!=='darwin' && run===runLocal) || !sessionId.test(id) || !Number.isFinite(ended)) return
+  const lock=path.join(home,'thread-writer-locks',id+'.lock')
+  const opts={timeout:2500,maxBuffer:65536,shell:false,env:{PATH:'/usr/bin:/bin:/usr/sbin:/sbin',LC_ALL:'C'}}
+  try {
+    const a=await lstat(lock),b=await lstat(file)
+    if (a.mtimeMs>ended || [a,b].some(x=>!x.isFile() || x.uid!==process.getuid())) return
+    const {stdout}=await run('/usr/sbin/lsof',['-nP','-FpfaiD',lock,file],opts)
+    const writers=new Set(),owned=new Set()
+    let pid,access,device
+    for (const line of stdout.split('\n')) {
+      const value=line.slice(1)
+      if (line[0]==='p') pid=value
+      if (line[0]==='f') access=device=undefined
+      if (line[0]==='a') access=value
+      if (line[0]==='D') device=Number(value)
+      if (line[0]!=='i' || !['w','u'].includes(access)) continue
+      if (device===a.dev && value===String(a.ino)) owned.add(pid)
+      if (device===b.dev && value===String(b.ino)) writers.add(pid)
+    }
+    const [owner]=owned
+    if (owned.size!==1 || writers.size!==1 || !writers.has(owner) || !/^\d+$/.test(owner)) return
+    const ps=async (p,fields)=>(await run('/bin/ps',['-ww','-p',p,'-o',fields],opts)).stdout.trim()
+    const match=/^(\d+)\s+(\/Applications\/(?:ChatGPT|Codex)\.app\/Contents\/)Resources\/(?:codex-cli\/CodexCLI\.app\/Contents\/MacOS\/)?codex$/.exec(await ps(owner,'ppid=,comm='))
+    if (!match || !(await ps(match[1],'comm=')).startsWith(match[2])) return
+    return [owner,a.dev,a.ino,b.dev,b.ino].join('/')
+  } catch {
+    // 只读探测，无法核对时保留原有客户端的全部校验。
+    return undefined
+  }
+}
+
+// Orca 的独立工作树可在桌面端切回同一仓库的另一个工作树。两边必须都是根目录。
+async function sameWorktreeRepository(from,to) {
+  if (typeof from!=='string' || !path.isAbsolute(from) || /[\r\n\0]/.test(from)) return false
+  async function common(cwd) {
+    const {stdout}=await runLocal('/usr/bin/git',['--no-optional-locks','-C',cwd,'rev-parse',
+      '--path-format=absolute','--git-common-dir','--show-toplevel'],{
+      env:{PATH:'/usr/bin:/bin',GIT_TERMINAL_PROMPT:'0'},timeout:2500,maxBuffer:16384,shell:false})
+    const [dir,top,...rest]=stdout.trimEnd().split('\n')
+    if (top===cwd && !rest.length && path.isAbsolute(dir)) return dir
+  }
+  try {
+    const [a,b]=await Promise.all([common(from),common(to)])
+    return !!a && a===b
+  } catch {return false}
+}
 
 export async function threadSurface(home, meta, id, mac = false) {
   const surface = sessionSurface(meta, id, mac)
@@ -1004,7 +1056,7 @@ async function readExits(file,{source,sourceBytes,sourceTurn,commandTurns,belayA
   return complete ? 'complete' : 'waiting'
 }
 
-export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck) {
+export async function sourceSnapshot(home, ticket, active, archiving = false, idleCheck, inspectPending = false) {
   const {source,sourceBytes,sourceMtime} = ticket
   const file = await findRollout(home, source, ticket.belay ? 'belay' : ticket.desktop ? 'desktop' : 'codexhost')
   const proof = ticket.belay || ticket.desktop
@@ -1014,7 +1066,8 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
   const lateNotice=info.size>sourceBytes && (ticket.belay && ticket.belayAgents?.length || !proof && ticket.hostSettingsDigest)
   if (archiving && (ticket.runningCommands?.length || lateNotice)) {
     if (ticket.goal) return false
-    let state = await commandExitState(file,ticket,info)
+    let state = await commandExitState(file,ticket,info,inspectPending)
+    if (inspectPending && state instanceof Set && active()) return {file,info,pending:state}
     while (state === 'waiting' && ticket.runningCommands?.length && active() && ticket.waitForCommands) {
       await ticket.waitForCommands()
       if (!active()) return false
@@ -1039,12 +1092,14 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   if (request.preemptive) return
+  let desktopOwner
   const version = await stat(file)
   const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const archive = !mac && request.archiveOriginal === true
   const hash = mac || archive ? createHash('sha256') : undefined
   const pendingQuestions = new Set()
+  let orcaQuestion
   const goal = { triggered: false, updated: false }
   // A Host may still list unanswered async questions from earlier turns.
   // Keep only their call IDs in memory, never the tool arguments or answers.
@@ -1154,6 +1209,10 @@ export async function readHandoff(home, file, request) {
         if (mac && !matchesSession(meta,request.id,request.target)) {
           if (request.target !== 'codexhost') return
           surface = await threadSurface(home, meta, request.id, true)
+          if (surface==='orca') {
+            desktopOwner=await (request.desktopWriter || desktopWriter)(home,request.id,file,request.ended)
+            if (desktopOwner) surface='desktop'
+          }
           if (!(surface === 'desktop' && request.desktop || surface === 'cli' && request.cli ||
               surface === 'orca' && request.orca===true)) return
         }
@@ -1306,6 +1365,12 @@ export async function readHandoff(home, file, request) {
           }
         }
         if (text) idleReview = idleReviewPrompt.test(text)
+        // Orca 将单选答复存为引用原问题的用户消息。匹配后仍把原文保留在交接摘要中。
+        if (own && orcaQuestion && orcaQuestion.turn===started && pendingQuestions.size===1 &&
+            pendingQuestions.has(orcaQuestion.id) && orcaQuestion.answers.includes(text.trim())) {
+          pendingQuestions.delete(orcaQuestion.id)
+          orcaQuestion=undefined
+        }
         if (own && (mac || archive) && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
@@ -1357,6 +1422,17 @@ export async function readHandoff(home, file, request) {
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
         if (own && (request.target === 'codexhost' || archive && surface === 'desktop') && p.name === 'request_user_input_async') {
           if (surface === 'desktop' || surface === 'cli' || surface === 'orca') pendingQuestions.add(p.call_id)
+          if (mac && meta.originator==='orca_desktop' && started && p.call_id) {
+            orcaQuestion=undefined
+            try {
+              const {questions}=JSON.parse(p.arguments)
+              const q=questions?.[0]
+              if (Array.isArray(questions) && questions.length===1 && typeof q?.title==='string' && q.title.trim() &&
+                  Array.isArray(q.options) && q.options.every(x=>typeof x==='string' && x.trim())) {
+                orcaQuestion={id:p.call_id,turn:started,answers:q.options.map(x=>'> '+q.title+'\n\n'+x)}
+              }
+            } catch { /* 缺少可核对的题目，继续阻止接续。 */ }
+          }
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
           if (mac) continue
         }
@@ -1400,7 +1476,9 @@ export async function readHandoff(home, file, request) {
     // CodexHost 和 Belay 只接续完全访问的普通会话。
     if ((macCli && !isModelRoute(turn.model)) ||
         (!useLatest && (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never')) ||
-        !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
+        !path.isAbsolute(cwd) || /[\r\n\0]/.test(cwd)) return
+    if (cwd!==meta.cwd && !(desktopOwner && surface==='desktop' && turn.cwd===cwd &&
+        applied?.cwd===cwd && applied.model===turn.model && await sameWorktreeRepository(meta.cwd,cwd))) return
     // A rejected initial branch query or an unread handoff must never spawn a chain.
     if ((!parent && user.length === 1 && user[0].text === branchPrompt) ||
         (parent && !recorded.size && !user.length)) return
@@ -1510,6 +1588,7 @@ export async function readHandoff(home, file, request) {
     ...(hostSettingsDigest && !groupSeen && !goal.triggered && !goal.updated && {hostSettingsDigest}),
     ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
     ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
+    ...(desktopOwner && {desktopOwner}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
@@ -1554,10 +1633,12 @@ export function briefPrompt(brief, file) {
     '等待下一轮原生群聊消息后再继续。先看所有新消息，优先遵守最新的暂停、取消、变更及权限要求。' +
     '只处理分配给自己的未完成工作，按群消息序号去重。先核对工作区、Git 提交与远端状态，已完成的步骤不要重复。' +
     '无法确认发送、提交、推送或部署结果时暂停并请用户确认。不要向群里披露私有内容。')
-  if (brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length) {
-    return configuredPrompt(brief.source, file, brief.customPrompt, {
+  const prompt = brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length
+    ? configuredPrompt(brief.source, file, brief.customPrompt, {
       cwd: brief.cwd, branch: brief.gitBranch, handoffTitle: brief.handoffTitle, ...brief.variables
     })
-  }
-  return promptFor(brief.source, file, brief.goalHandoff, brief.pendingQuestions, brief.handoffTitle)
+    : promptFor(brief.source, file, brief.goalHandoff, brief.pendingQuestions, brief.handoffTitle)
+  return brief.desktopArchive?.source===brief.source && !brief.goalHandoff && !brief.pendingQuestions?.length
+    ? prompt+'\n请先在一次工具结果里完整输出上述 UTF-8 摘要原文，确保没有截断、筛选字段或重新排版，否则无法确认接手。'+
+      '再按 desktopArchive 核对旧任务，保留仍需的工作，处理完再复核并归档指定的旧对话。' : prompt
 }

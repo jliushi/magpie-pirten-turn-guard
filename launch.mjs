@@ -16,10 +16,11 @@ import { archiveChannel, launchCodexHost, sourceGoal, stoppedHostBranch } from '
 import { launchBelay } from './belay.mjs'
 import { findCodex as findMacCli, openMacResume, openMacTerminal, switchMacTab } from './mac-terminal.mjs'
 import { createMacDesktop, macCodex } from './desktop.mjs'
+import { desktopArchiveNote } from './desktop-review.mjs'
 import { queueDesktopArchive } from './windows-archive.mjs'
 
 import { branchPrompt, briefPrompt, digest, childNotice, findRollout, handoffFolder, handoffTag, isModelRoute, readHandoff, removeBrief,
-  surfaceFile, turnKey, userText, isLimitError } from './handoff.mjs'
+  surfaceFile, turnKey, userText, isLimitError, desktopWriter } from './handoff.mjs'
 import { findDesktopCodex, handoffStarted, openDesktopThread, queueMessage, resumeThread, successorFor, threadId,
   withdrawHandoff, writerHeld } from './successor.mjs'
 import { clearNotice, notify, readNotices } from './runtime.mjs'
@@ -1815,6 +1816,10 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
     let briefDigest
     async function saveBrief() {
       brief.sourceBytes = version.size
+      if (macDesktop && request.archiveOriginal===true && !brief.pendingQuestions?.length && !brief.goalHandoff &&
+          runningCommands.every(id=>/^\d+$/.test(id))) {
+        brief.desktopArchive=await desktopArchiveNote(home,file,brief.source,runningCommands)
+      } else delete brief.desktopArchive
       if ((belay ? request.deleteBelayOriginal : !macDesktop) && runningCommands.length && runningCommands.every(id=>/^\d+$/.test(id))) {
         brief.backgroundNote = '原会话交接时仍有 ' + runningCommands.length + ' 项后台命令。完成任务后请在原授权范围内核实并正常释放本任务独占且已用完的临时资源。保留仍在使用、归属不明或其他会话依赖的进程。'
       } else delete brief.backgroundNote
@@ -1855,6 +1860,7 @@ async function transferMac(home, request, launch, adapter, desktop, pause, tools
         active()
     }
     async function current() {
+      if (result.desktopOwner && result.desktopOwner!==await (request.desktopWriter || desktopWriter)(home,request.id,file,request.ended)) return false
       if (belay && await findRollout(home, request.id, 'belay') !== file) return false
       if ((macDesktop || orca || cli) && await findRollout(home,request.id)!==file) return false
       const info = await stat(file)
