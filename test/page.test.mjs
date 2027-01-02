@@ -44,7 +44,11 @@ test('the desktop sidebar can still load either cached entry after a plugin upgr
   assert.doesNotMatch(html, /id="queueHandoff"/)
   assert.match(html, /<label class="mac">\s*<span>接续前多发.*\s*<input id="askBranch"/)
   assert.equal(pkg.magpie.options.stopOnRejection, true)
-  assert.match(html, /自动接续主会话和子代理/)
+  assert.match(html, /自动守护.*Pirten 和星驰总开关/)
+  assert.match(html, /Pirten 守护.*新会话接续/)
+  assert.match(html, /星驰守护.*原会话原生压缩/)
+  assert.match(html, /用 Codex 原生失败记录为 Pirten 补接/)
+  assert.doesNotMatch(html, /星驰直连|官方 Codex 直连|XINGCHI_API_KEY/)
   for (const text of [html, pkg.magpie.summary.zh, await read('README.md')]) {
     assert.match(text, /GPT.*100 轮.*100 次调用.*250K/)
     assert.doesNotMatch(text, /Gemini|140 轮/i)
@@ -172,6 +176,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', mi
   }
   element('fieldset').disabled = true
   element('#provider-choices').append(new Element('summary'))
+  element('#xingchi-provider-choices')?.append(new Element('summary'))
   for (const name of ['handoff', 'review', 'privacy']) {
     const tab = element('#' + name + '-tab')
     tab.tag = 'button'
@@ -180,7 +185,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', mi
     element('.settings-tabs').append(tab)
     element('#' + name + '-panel').hidden = name !== 'handoff'
   }
-  const magpie = {ready: Promise.resolve(), read: async () => list, options: {
+  const magpie = {ready: Promise.resolve(), read: async key => { assert.equal(key, 'providers:list'); return list }, options: {
     get: async () => initial,
     set: async next => {
       if (failSave) throw new Error('save-failed')
@@ -204,7 +209,7 @@ async function settingsPage(initial, list, runtimeCSS = '', platform='Win32', mi
     update(css) { runtimeCSS = css; refresh() },
     failSaving() { failSave = true },
     focused: () => focused,
-    button: id => [...element('#providers').children, ...element('#available-providers').children]
+    button: (id, prefix = '') => [...element('#' + prefix + 'providers').children, ...element('#' + prefix + 'available-providers').children]
       .find(button => button.dataset.provider === id)
   }
 }
@@ -220,6 +225,108 @@ async function statusFiles(t) {
     }
   }
 }
+
+test('Xingchi selects Magpie providers while the Pirten native switch and platform stop stay independent', async t => {
+  const {css} = await statusFiles(t)
+  const initial = {providers:[],resumeAfterStop:45}
+  const page = await settingsPage(initial, [{id:'xc'},{id:'XingchiAPI'},{id:'p2'}], await css({xingchi:'off'}))
+  assert.ok(page.button('xc'))
+  assert.ok(page.button('xc','xingchi-'))
+  assert.ok(page.button('p2'))
+  const toggle = page.element('#xingchiEnabled')
+  assert.equal(toggle.checked,false)
+  assert.equal(page.element('#nativeFailures').checked,true)
+  const start = Date.now()
+  toggle.checked = true
+  page.element('#nativeFailures').checked = false
+  page.element('fieldset').handlers.change({target:toggle})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(page.saved[0].xingchiEnabled,true)
+  assert.equal(page.saved[0].xingchiStrategy,'compact')
+  assert.equal(page.saved[0].xingchiContinue,true)
+  assert.equal(page.saved[0].xingchiFallback,false)
+  assert.equal(page.element('#xingchi-options').hidden,false)
+  assert.match(page.element('#xingchi-action').textContent,/原生 .compact/)
+  assert.match(page.element('#xingchi-delivery').textContent,/后台压缩/)
+  assert.ok(page.saved[0].xingchiSince >= start)
+  assert.equal(page.saved[0].nativeFailures,false)
+  assert.deepEqual(page.saved[0].providers,[])
+  assert.match(page.element('#xingchi-status').textContent,/选择 Magpie 供应商/)
+  await page.button('xc','xingchi-').handlers.click()
+  assert.deepEqual(page.saved.at(-1).xingchiProviders,['xc'])
+  assert.ok(page.saved.at(-1).xingchiProviderSince.xc >= start)
+  assert.equal(page.button('xc','xingchi-').parentElement,page.element('#xingchi-providers'))
+  page.update(await css({xingchi:'listening'}))
+  assert.equal(page.element('#runtime-state').textContent,'正在监控')
+  page.update(await css({xingchi:'compacting'}))
+  assert.match(page.element('#xingchi-status').textContent,/压缩上下文/)
+  page.update(await css({xingchi:'resuming'}))
+  assert.match(page.element('#xingchi-status').textContent,/继续任务/)
+  const strategy = page.element('#xingchiStrategy')
+  page.element('#xingchiContinue').checked = false
+  page.element('#xingchiFallback').checked = true
+  strategy.value = 'handoff'
+  page.element('fieldset').handlers.change({target:strategy})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(page.saved.at(-1).xingchiStrategy,'handoff')
+  assert.equal(page.saved.at(-1).xingchiContinue,false)
+  assert.equal(page.saved.at(-1).xingchiFallback,true)
+  assert.equal(page.element('#xingchi-compact-options').hidden,true)
+  assert.equal(page.element('#xingchiContinue').disabled,true)
+  assert.equal(page.element('#xingchi-delivery').hidden,false)
+  page.update(await css({xingchi:'blocked'}))
+  assert.match(page.element('#xingchi-status').textContent,/已暂停/)
+  const resume = page.element('#resumeXingchi')
+  assert.equal(resume.hidden,false)
+  await resume.handlers.click()
+  assert.equal(page.saved.at(-1).resumeAfterStop,45)
+  assert.equal(page.saved.at(-1).xingchiSince,page.saved.at(-1).xingchiResumeAfter)
+  page.update(await css({xingchi:'missing'}))
+  assert.match(page.element('#xingchi-status').textContent,/选择 Magpie 供应商/)
+  assert.equal(resume.hidden,true)
+})
+
+test('Magpie provider moves persist both assignments together, including when paused and after a failed save', async t => {
+  const {css} = await statusFiles(t)
+  const list = [{id:'pirten'},{id:'p2'},{id:'custom-xc',name:'星驰副号'}]
+  const page = await settingsPage({providers:['pirten','p2'],xingchiEnabled:true,
+    xingchiProviders:['custom-xc'],xingchiProviderSince:{'custom-xc':123}},list,await css({watching:true,xingchi:'blocked'}))
+  assert.equal(page.element('#runtime-state').textContent,'星驰已暂停')
+  assert.match(page.button('p2','xingchi-').textContent,/从Pirten移入/)
+  assert.match(page.button('custom-xc').textContent,/星驰副号（custom-xc）.*从星驰移入/)
+  const since = Date.now()
+  await page.button('p2','xingchi-').handlers.click()
+  assert.equal(page.saved.length,1)
+  assert.deepEqual(page.saved[0].providers,['pirten'])
+  assert.deepEqual(page.saved[0].xingchiProviders,['custom-xc','p2'])
+  assert.equal(page.saved[0].xingchiProviderSince['custom-xc'],123)
+  assert.ok(page.saved[0].xingchiProviderSince.p2>=since)
+  const loaded = await settingsPage(page.saved[0],list)
+  assert.equal(loaded.button('p2','xingchi-').parentElement,loaded.element('#xingchi-providers'))
+  await loaded.button('p2').handlers.click()
+  assert.deepEqual(loaded.saved[0].providers,['pirten','p2'])
+  assert.deepEqual(loaded.saved[0].xingchiProviders,['custom-xc'])
+  assert.deepEqual(loaded.saved[0].xingchiProviderSince,{'custom-xc':123})
+  loaded.failSaving()
+  await loaded.button('custom-xc').handlers.click()
+  assert.equal(loaded.saved.length,1)
+  assert.equal(loaded.button('custom-xc','xingchi-').parentElement,loaded.element('#xingchi-providers'))
+  assert.equal(loaded.button('custom-xc').parentElement,loaded.element('#available-providers'))
+})
+
+test('an older Pirten-only frame cannot silently take a Magpie supplier assigned to Xingchi', async () => {
+  const initial = {providers:['p2'],xingchiProviders:['xc'],xingchiEnabled:true,nativeFailures:false}
+  const missing = ['#xingchiEnabled','#xingchi-providers','#xingchi-available-providers','#xingchi-provider-choices',
+    '#xingchi-delivery','#xingchi-status','#xingchiStrategy','#nativeFailures']
+  const page = await settingsPage(initial,[{id:'p2'},{id:'xc'}],'','Win32',missing)
+  assert.equal(page.button('xc').hidden,true)
+  assert.equal(page.button('p2').hidden,false)
+  page.element('#enabled').checked = false
+  page.element('fieldset').handlers.change()
+  assert.equal(page.saved[0].enabled,false)
+  assert.deepEqual(page.saved[0].xingchiProviders,['xc'])
+  assert.equal(page.saved[0].nativeFailures,false)
+})
 
 test('worker status shows questions separately from active work without displaying message bodies', async () => {
   const rows = [{short:'aaaa1111',state:'needs-input',question:'不应展示',firstTurnReplies:12,

@@ -23,6 +23,7 @@ import { openTerminalThread } from '../launch.mjs'
 import { EventEmitter } from 'node:events'
 import { continuation } from '../config.mjs'
 import { handoffIndex } from '../history.mjs'
+import { nativeFailure, terminalEvent } from '../native-failures.mjs'
 
 const time = new Date(2026, 0, 1, 12)
 const uuid = n => {
@@ -169,6 +170,23 @@ function desktopApp(root, server, opened) {
 
 const go = (root, request, server, launch = forbidden, desktop = forbidden, tools = {}) =>
   transfer(root, request, launch, server.prepare, desktop, instant, {...server.tools, ...tools})
+
+test('a simultaneous usage row and native fallback claim the same turn even if the timestamps differ', async t => {
+  const root = await home(t)
+  const request = await stopped(root)
+  const file = rollout(root,source)
+  const bytes = (await readFile(file,'utf8')).replace(limit,'HTTP 400: '+limit)
+  await writeFile(file,bytes)
+  const native = nativeFailure({id:source,model,source:'cli',originator:'codex-tui',model_provider:'magpie'},
+    terminalEvent(bytes),{providers:new Set([provider]),routes:new Set(),since:+time-1000,now:+time})
+  assert.equal(native.turn,'task')
+  const server = codex(root)
+  const results = await Promise.all([go(root,{...native,deliveryMode:'background'},server),
+    go(root,{...request,ended:+time+10,deliveryMode:'background'},server)])
+  assert.deepEqual(results.sort(),['duplicate','resumed-background'])
+  assert.equal(server.started,1)
+  assert.equal(server.calls.filter(item=>item.method==='thread/queue/add').length,1)
+})
 
 const notices = async root => (await readNotices(root)).map(({status, thread, kind, done}) => ({status, thread, kind, done}))
 

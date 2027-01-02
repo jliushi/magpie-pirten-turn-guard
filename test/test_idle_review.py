@@ -262,6 +262,14 @@ class IdleReview(unittest.TestCase):
         self.assertEqual(self.tracked()[CHILD]["state"], "unreadable")
         self.assertFalse(self.sent)
 
+    def test_xingchi_selection_excluded_from_pirten_idle_reviews(self):
+        opts = dict(idleReview=True, providers=["xc", "my-star", "p2"],
+                    xingchiProviders=["xc", "my-star"], reviewSince=TIME-1)
+        spec = str(Path(review.__file__).resolve().parent)
+        plugins = dict(plugins=[dict(spec=spec, options=opts)])
+        (self.home / "plugins.json").write_text(json.dumps(plugins), encoding="utf8")
+        self.assertEqual(review.config(self.home, self.home)[1], {"p2"})
+
     def test_supplier_pause_stops_idle_child_dispatch_until_resume(self):
         self.add(CHILD)
         path = self.home / "pirten-handoff" / "stopped.json"

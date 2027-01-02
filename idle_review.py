@@ -1136,7 +1136,11 @@ def config(folder, home=None):
                     providers = []
             except FileNotFoundError:
                 pass
-        return since, set(providers), (opts.get("reviewRepo") or "").strip()
+        xingchi = opts.get("xingchiProviders")
+        selected = set(providers)
+        if isinstance(xingchi, list):
+            selected.difference_update(name for name in xingchi if isinstance(name, str))
+        return since, selected, (opts.get("reviewRepo") or "").strip()
 
 
 def log(tid, status):

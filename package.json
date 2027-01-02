@@ -1,11 +1,11 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.18.1",
+  "version": "1.18.2-xingchi.4",
   "private": true,
   "license": "MIT",
   "type": "module",
   "main": "./worker-tools.mjs",
-  "description": "Pirten百轮守护 · 在上游 HTTP 400 中断后接续 Windows 和 macOS 的 Codex CLI 与桌面端任务，Mac 另支持 CodexHost、Orca 和 Belay。",
+  "description": "Pirten百轮守护 · 在 Magpie 中分别选择 Pirten 接续和星驰原生压缩的供应商。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -23,6 +23,13 @@
   },
   "files": [
     "pirten.hooks.mjs",
+    "codex-watcher.mjs",
+    "codex-control.mjs",
+    "xingchi-compact.mjs",
+    "xingchi-window.mjs",
+    "xingchi-desktop.ps1",
+    "native-failures.mjs",
+    "xingchi.mjs",
     "worker-tools.mjs",
     "workers.mjs",
     "worker-session.mjs",
@@ -73,8 +80,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 用量按 100 轮 / 100 次调用 / 250K 单次输入估算。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. The usage panel estimates GPT limits at 100 replies / 100 calls / 250K input tokens per request."
+      "zh": "从 Magpie 分别选择供应商。Pirten 到限后新会话接续，星驰默认原会话压缩并继续。Pirten GPT 用量按 100 轮 / 100 次调用 / 250K 单次输入估算。",
+      "en": "Choose Magpie providers for Pirten handoff and native Codex compaction for Xingchi. Pirten GPT usage estimates use 100 replies / 100 calls / 250K input tokens per request."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -83,6 +90,15 @@
     ],
     "options": {
       "enabled": true,
+      "nativeFailures": true,
+      "xingchiEnabled": false,
+      "xingchiProviders": [],
+      "xingchiProviderSince": {},
+      "xingchiStrategy": "compact",
+      "xingchiContinue": true,
+      "xingchiFallback": false,
+      "xingchiSince": 0,
+      "xingchiResumeAfter": 0,
       "providers": [
         "pirten"
       ],

@@ -3,6 +3,7 @@
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import {randomUUID} from 'node:crypto'
+import {setTimeout as sleep} from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { readStop } from './stop.mjs'
 
@@ -16,6 +17,8 @@ export { installedPlugin } from './config.mjs'
 // Outcomes the user should know about. Each source keeps its latest one, plus
 // separate ones for sub-agents and drafts, until replaced, cleared or expired.
 export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-server-profile', 'missing-directory',
+  'compact-unavailable', 'compact-unconfirmed', 'compact-failed', 'compact-ready', 'compact-resumed', 'compact-queued',
+  'compact-window', 'compact-settings', 'compact-resume-failed',
   'codex-missing', 'history-unreadable', 'subagent-queued', 'subagent-interrupted', 'draft-cut', 'early-limit',
   'resume-unconfirmed', 'app-server-failed', 'forwarded', 'forward-refused', 'subagent-early-limit',
   'subagent-loop-guard', 'run-stopped',
@@ -87,20 +90,30 @@ export function reportWorker({id, state, counts, previous, at}) {
   void refreshWorkers?.()
 }
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, meters, requestAt, responseAt,
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, meters, xingchi, requestAt, responseAt,
     history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
   const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,calls,roundLimit,callLimit,peak,contextLimit,quiet,closed,level})=>
     ({suffix,provider,member,surface,rounds,calls,roundLimit,callLimit,peak,contextLimit,quiet,closed,level}))
   const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown, meters:readings,
-    requestAt, responseAt, history, workers:workers.size ? [...workers.values()]
+    requestAt, responseAt, history, xingchi, workers:workers.size ? [...workers.values()]
       .filter(row => Date.now() - row.at < 86400000).sort((a,b) => b.at - a.at).slice(0,12) : undefined}))
     .toString('base64')
   const tmp = path.join(folder, 'runtime.' + randomUUID() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})
   try {
-    await rename(tmp, path.join(folder, 'runtime.css'))
+    // Windows can deny replacement while the Magpie page is reading the CSS.
+    // Retry the same snapshot so a switch-off isn't shown as still listening.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(tmp, path.join(folder, 'runtime.css'))
+        break
+      } catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || attempt >= 4) throw error
+        await sleep(40 * 2 ** attempt)
+      }
+    }
   } catch (error) {
     await rm(tmp, {force: true})
     throw error

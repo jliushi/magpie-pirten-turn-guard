@@ -40,6 +40,28 @@ export async function indexedThreads(home, since, childrenOnly = false, archive)
   }
 }
 
+// Include only user conversations. The rollout is authoritative for the last
+// turn and provider. The index limits how many files a quiet guard touches.
+export async function recentCodexThreads(home, since, changed = []) {
+  const file = path.join(home, 'state_5.sqlite')
+  if (!existsSync(file)) return
+  const {Database} = await import('bun:sqlite')
+  const db = new Database(file, {readonly: true})
+  try {
+    const columns = 'SELECT id, rollout_path, model, model_provider, source, originator, thread_source FROM threads '
+    const ordinary = "WHERE archived=0 AND source IN ('cli','vscode','exec') AND (thread_source IS NULL OR thread_source='user') AND "
+    const rows = db.query(columns + ordinary + 'updated_at_ms>=? ORDER BY updated_at_ms').all(since)
+    if (changed.length) {
+      const lookup = db.query(columns + ordinary + 'id=? AND updated_at_ms<?')
+      for (const id of changed) {
+        const row = lookup.get(id, since)
+        if (row) rows.push(row)
+      }
+    }
+    return rows
+  } finally { db.close() }
+}
+
 // App Server owns every write. Its thread/read response does not expose
 // all sidebar flags, so read the source row again just before archiving.
 export async function archiveRow(home, id) {

@@ -29,6 +29,7 @@ import { continuation, handoffRetentionHours, inScope, installedPlugin, magpieCo
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
+import { createNativeGuard } from './codex-watcher.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const configDir = magpieConfigDir()
@@ -231,7 +232,8 @@ function viewerEnabled() {
 }
 
 const panel = historyPanel(home, {allowed: viewerEnabled})
-const refreshStatus = process.platform === 'win32' && process.versions.bun
+const pluginHost = process.versions.bun && !import.meta.main
+let refreshStatus = process.platform === 'win32' && pluginHost
   ? startStatus(home, () => Boolean(timer), observed, () => panel.read(viewerEnabled(), recentSession))
   : undefined
 
@@ -269,18 +271,20 @@ export function retryDelay(retry, reason) {
 export function savedSwitch(plugins, folder) {
   const plugin = installedPlugin(plugins, folder)
   if (plugin?.off || plugin?.disabled) return () => false
-  if (!plugin) return () => true
+  if (!plugin) return (_, request) => !request?.nativeError
   const options = plugin.options || {}
   const providers = selectedProviders(options)
   const preferences = continuation(options)
-  return (provider, request) => options.enabled !== false && providers.has(provider) && inScope(preferences, request)
+  return (provider, request) => options.enabled !== false && providers.has(provider) && inScope(preferences, request) &&
+    (!request?.nativeError || options.nativeFailures !== false)
 }
 
 function savedOn(provider, request) {
   try {
     return savedSwitch(JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, '')).plugins, folder)(provider, request)
   } catch {
-    return true // Missing or being rewritten: keep what this host was told.
+    // A native event has no incoming Magpie request proving that we're enabled.
+    return !request?.nativeError
   }
 }
 
@@ -310,15 +314,16 @@ async function reportSubagents(request, status) {
 }
 
 function selected(provider, request) {
-  return settings.enabled && settings.providers.has(provider) && inScope(settings.preferences, request)
+  return settings.enabled && settings.providers.has(provider) && inScope(settings.preferences, request) &&
+    (!request?.nativeError || settings.nativeFailures)
 }
 
 function schedule(request) {
-  if (!selected(request.provider, request)) return watcher?.complete(request)
-  // A different turn in the same source session can fail while this one is
-  // still opening. The on-disk turn lock also deduplicates across hosts.
-  const key = requestKey(request)
-  const origin = watcher
+  // Only a usage row owns a cursor entry. Native and usage timestamps can
+  // differ, so both ultimately claim the same on-disk source/turn lock.
+  const key = request.nativeError ? request.id + ':native:' + request.turn : requestKey(request)
+  const origin = request.nativeError ? undefined : watcher
+  if (!selected(request.provider, request)) return origin?.complete(request)
   if (pending.has(key) || running.has(key)) return
   const delay = request.retry ? retryDelay(request.retry, request.reason) : handoffDelay(request.ended, settings.delaySeconds)
   const task = setTimeout(async () => {
@@ -350,7 +355,7 @@ function schedule(request) {
       if (!request.child && !request.followChild) {
         status = await transfer(home, {...attempt, signal: job.controller.signal, deliveryMode: settings.deliveryMode,
           resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
-          onScope: scope => { job.scope = scope },
+          onScope: scope => { job.scope = {...scope, nativeError: request.nativeError} },
           active: () => !job.controller.signal.aborted && selected(request.provider, job.scope) &&
             savedOn(request.provider, job.scope)})
       }
@@ -501,10 +506,12 @@ export function deliveryMode(options) {
 function configure(options) {
   const providers = selectedProviders(options)
   const preferences = continuation(options)
-  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact, ...providers].join('|')
+  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact,
+    options?.nativeFailures !== false, ...providers].join('|')
   const changed = settings?.scope !== scope
   settings = {
     providers, preferences, scope,
+    nativeFailures: options?.nativeFailures !== false,
     historyViewer: options?.historyViewer === true,
     archiveOriginal: options?.archiveOriginal === true,
     deliveryMode: deliveryMode(options),
@@ -624,15 +631,30 @@ export function installedOptions(plugins, folder) {
   if (plugin && !plugin.off && !plugin.disabled) return plugin.options ?? {providers: ['pirten']}
 }
 
+// The gateway host imports the hook even before the first request. Recheck the
+// installed copy on each scan and immediately before delivery. A partial write
+// throws, so the guard waits for a valid snapshot instead of trusting stale options.
+export function readPluginOptions(file, root) {
+  try {
+    const {plugins} = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    return installedOptions(plugins, root)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
+
 const macGuard = process.platform === 'darwin' ? createGuard({
   home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config), observed,
-  statusPublisher: (dir, watching, state) => startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
+  statusPublisher(dir, watching, state) {
+    refreshStatus = startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
+    return refreshStatus
+  }
 }) : undefined
 
-if (process.versions.bun && (refreshStatus || macGuard)) {
+if (pluginHost && (refreshStatus || macGuard)) {
   try {
-    const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
-    const options = installedOptions(plugins, folder)
+    const savedOptions = () => readPluginOptions(config, folder)
+    const options = savedOptions()
     if (options) {
       // Expiry must keep running even when automatic continuation is off.
       let cleaningFiles = false
@@ -646,6 +668,18 @@ if (process.versions.bun && (refreshStatus || macGuard)) {
       setInterval(sweep, 60_000).unref()
       if (macGuard) void macGuard.start(options).catch(logError)
       else configure(options)
+      const guard = createNativeGuard(home, {
+        options: savedOptions, usage,
+        gateway: macGuard ? undefined : schedule,
+        status(value) { observed.xingchi = value; refreshStatus?.() },
+        report(id, outcome) {
+          panel.invalidate()
+          console.info('[pirten-handoff] xingchi', id.slice(0, 8), outcome)
+          refreshStatus?.()
+        }
+      })
+      process.once('exit', () => { void guard.close() })
+      guard.start()
     }
   } catch (error) { logError(error) }
 }

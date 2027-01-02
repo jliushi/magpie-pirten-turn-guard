@@ -14,7 +14,8 @@ const hash = /^[a-f0-9]{64}$/
 function valid(t, reader) {
   return t?.surface === 'desktop' && threadId.test(t.source) && threadId.test(reader) && t.reader === reader &&
     t.source !== reader && typeof t.sourceTurn === 'string' && t.sourceTurn && t.key === digest(t.sourceTurn).slice(0, 24) &&
-    ['magpie', 'openai'].includes(t.desktop?.modelProvider) && hash.test(t.desktop.briefDigest) && hash.test(t.promptDigest) &&
+    ['magpie', 'openai'].includes(t.desktop?.modelProvider) &&
+    hash.test(t.desktop.briefDigest) && hash.test(t.promptDigest) &&
     Number.isSafeInteger(t.at) && Number.isSafeInteger(t.sourceBytes) && t.sourceBytes > 0 &&
     Array.isArray(t.runningCommands) && t.runningCommands.every(id => /^\d+$/.test(id))
 }
@@ -35,7 +36,7 @@ async function json(file) {
 // Run outside the gateway request and the delivery loop. On Windows a lock
 // file can outlive its owner, so check whether it is actually held. A busy
 // source never starts a second server and survives a plugin restart.
-export async function pollDesktopArchives(home, {active, cleanup, stopped, locked = id => writerHeld(home, id),
+export async function pollDesktopArchives(home, {active, cleanup, stopped, xingchi = false, locked = id => writerHeld(home, id),
     find = findDesktopCodex, lookup = archiveRow, server, report = () => {}}) {
   const dir = directory(home)
   if (!existsSync(dir)) return
@@ -48,6 +49,7 @@ export async function pollDesktopArchives(home, {active, cleanup, stopped, locke
     })
     try {
       const job = await json(file)
+      if ((job?.desktop?.kind === 'xingchi') !== xingchi) continue
       const enabled = () => active(job) && Date.now() - job.at <= maxAge
       if (!valid(job, reader) || !enabled() || await stopped()) { await forget(); continue }
       const folder = handoffFolder(home, job.source, job.key)

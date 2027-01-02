@@ -79,6 +79,35 @@ class TerminalReplay(unittest.TestCase):
         patches.start()
         self.addCleanup(patches.stop)
 
+    def test_compact_requires_the_native_suggestion_and_an_exact_echo(self):
+        command = "/compact"
+        echo = "› /compact"
+        suggestion = "› /compact  summarize conversation to prevent hitting the context limit"
+        frame = (len(echo), [suggestion, echo], [MODEL])
+        self.assertEqual(tab.composer_status(frame, MODEL, command), 0)
+        for rows in [[echo], [suggestion], ["› /new  Start new", echo], [suggestion, echo + " 我的草稿"]]:
+            self.assertNotEqual(tab.composer_status((len(echo), rows, [MODEL]), MODEL, command), 0)
+
+    def test_private_compact_does_not_type_over_a_draft_or_confirm_after_cancellation(self):
+        with TemporaryDirectory() as directory, patch.dict(tab.os.environ, {"CODEX_HOME": directory}), \
+                patch.object(tab, "kernel", Mock()), patch.object(tab, "other_writers", return_value=set()):
+            sid = self.new.stem
+            file = Path(directory) / "sessions" / ("rollout-test-" + sid + ".jsonl")
+            file.parent.mkdir()
+            file.write_bytes(b"checked")
+            job = dict(file=str(file), bytes=file.stat().st_size, model=MODEL, id=sid, text="/compact")
+            self.frame = (3, [ERROR, "› a"], [MODEL])
+            self.assertEqual(tab.compact_console(job, lambda *_: True), tab.BUSY)
+            self.assertEqual(self.sent, [])
+            self.frame = IDLE
+            def show_menu(pid, text):
+                self.sent.append(text)
+                self.frame = (10, ["› /compact  summarize", "› /compact"], [MODEL])
+            with patch.object(tab, "send", show_menu):
+                result = tab.compact_console(job, lambda stage, _: stage == "ready")
+            self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
+            self.assertEqual(self.sent, ["/compact"])
+
     def advance(self, seconds):
         self.time += seconds
 
@@ -1892,6 +1921,32 @@ class ResumeReplay(unittest.TestCase):
 
     def resume(self):
         return tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True)
+
+    def test_xingchi_handoff_only_opens_the_verified_successor_and_leaves_drafts_alone(self):
+        sid = SUCCESSOR[:-1] + '5'
+        prompt = '【星驰 自动接续 ' + sid + '】离线回放'
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            saved = root / 'pirten-handoff' / sid / 'brief.json'
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({'source':sid, 'xingchiProvider':'xc'}), encoding='utf8')
+            source = root / 'source.jsonl'
+            source.touch()
+            env = {'PIRTEN_GUARD_PROVIDER':'xc'}
+            with patch.dict(tab.os.environ, env, clear=True):
+                self.assertEqual(tab.main(saved, 'gpt-5.4', prompt), tab.BUSY)
+            env['PIRTEN_GUARD_SUCCESSOR'] = SUCCESSOR
+            with patch.dict(tab.os.environ, env, clear=True), patch.object(tab, 'kernel', Mock()), \
+                    patch.object(tab, 'source_rollout', return_value=source), patch.object(tab, 'codex_owner', return_value=42), \
+                    patch.object(tab, 'wait_for_composer', side_effect=[tab.NOT_EMPTY,0]), \
+                    patch.object(tab, 'report_frame'), patch.object(tab, 'carry_draft') as carry, \
+                    patch.object(tab, 'resume_successor', return_value=0) as resume:
+                self.assertEqual(tab.main(saved, 'gpt-5.4', prompt), tab.NOT_EMPTY)
+                carry.assert_not_called()
+                resume.assert_not_called()
+                self.assertEqual(tab.main(saved, 'gpt-5.4', prompt), 0)
+                self.assertEqual(resume.call_args.args[3], SUCCESSOR)
+                self.assertEqual(self.sent, [])
 
     def test_resume_never_uses_another_limited_writer_in_the_same_console(self):
         with TemporaryDirectory() as folder:

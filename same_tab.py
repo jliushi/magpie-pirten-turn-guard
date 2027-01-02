@@ -251,18 +251,18 @@ def conversation(frame):
     return x - col - 1, pane[:split], pane[split:]
 
 
-def new_command_status(x, rows, require_menu=False):
+def new_command_status(x, rows, require_menu=False, command="/new"):
     # Codex draws the highlighted suggestion ABOVE a separate /new input.
     # A suggestion on its own is never a command we can confirm.
-    if not rows or rows[-1].strip() != "› /new":
+    if not rows or rows[-1].strip() != "› " + command:
         return NOT_EMPTY
-    if x != rows[-1].index("›") + 6:
+    if x != rows[-1].index("›") + 2 + len(command):
         return NOT_FOCUSED
     previous = next((line.strip() for line in reversed(rows[-4:-1]) if line.strip()), "")
     if re.match(r"^›\s*/", previous):
         # The help text varies across CLI versions and terminal widths. Match
         # the selected command token, with an independent exact echo above.
-        return 0 if re.match(r"^›\s*/new(?=\s|$)", previous) else NOT_EMPTY
+        return 0 if re.match(r"^›\s*" + re.escape(command) + r"(?=\s|$)", previous) else NOT_EMPTY
     return NOT_FOCUSED if require_menu else 0
 
 
@@ -369,9 +369,10 @@ def parked_composer(x, rows, footer, expected=None):
         end += 1
     if not status_rows(pane[end:]):
         return None
-    caret = pane[start].index("›") + (6 if expected == "/new" else 2)
-    if expected == "/new":
-        proven = new_command_status(caret, pane[:end], require_menu=True) == 0
+    slash = expected in ("/new", "/compact")
+    caret = pane[start].index("›") + 2 + (len(expected) if slash else 0)
+    if slash:
+        proven = new_command_status(caret, pane[:end], require_menu=True, command=expected) == 0
     elif expected:
         proven = matches_echo(pane[:end], expected)
     elif left:
@@ -399,7 +400,7 @@ def composer_frame(x, rows, footer, visible, expected=None):
     # Only after this helper typed something. The slash menu and a filled
     # composer hide the idle sidebar shortcut. Keep the strict idle checks
     # before typing; never use this path to accept an existing draft.
-    if expected == "/new" and new_command_status(pane_x, pane, require_menu=True) == 0:
+    if expected in ("/new", "/compact") and new_command_status(pane_x, pane, True, expected) == 0:
         return frame
     if expected and expected != "/new" and matches_echo(pane, expected):
         return frame
@@ -529,6 +530,8 @@ def composer_status(frame, model, expected=None, check_error=False, *, verified=
         return 0
     if expected == "/new":
         return new_command_status(x, rows)
+    if expected == "/compact":
+        return new_command_status(x, rows, require_menu=True, command=expected)
     return 0 if matches_echo(rows, expected) else NOT_EMPTY
 
 
@@ -1894,6 +1897,57 @@ def report_frame(pid, model, reason):
     print(shape, file=sys.stderr, flush=True)
 
 
+def compact_console(job, confirm):
+    """One guarded action in an exclusive Codex TUI. No global keyboard input."""
+    sid = job["id"]
+    home = Path(os.environ["CODEX_HOME"])
+    rollout = Path(job["file"])
+    if (not UUID.fullmatch(sid) or not rollout.is_relative_to(home / "sessions")
+            or not rollout.name.endswith("-" + sid + ".jsonl")):
+        return UNAVAILABLE
+    locks = home / "thread-writer-locks"
+    lock = locks / (sid + ".lock")
+    pid = codex_owner(lock)
+    if not pid or codex_owner(rollout) != pid or (job.get("owner") and job["owner"] != pid):
+        return UNAVAILABLE
+    text = job["text"]
+    if text != "/compact" and (not text.startswith("【星驰 压缩后继续】") or any(c in text for c in "\r\n\0")):
+        return BUSY
+    kernel.FreeConsole()
+    if not kernel.AttachConsole(pid):
+        return UNAVAILABLE
+    try:
+        version = rollout_version(rollout)
+        def current():
+            return (attached(pid) and codex_owner(lock) == pid and codex_owner(rollout) == pid
+                    and rollout_version(rollout) == version and version[0] == job["bytes"])
+
+        def ready(expected=None):
+            if not current() or other_writers(pid, locks, sid) or not current():
+                return False
+            frame = screen(expected)
+            return composer_status(frame, job["model"], expected, check_error=not expected and text == "/compact") == 0
+
+        if not ready() or not confirm("ready", pid) or not ready():
+            return BUSY
+        send(pid, text)
+        if not wait_for(lambda: composer(pid, job["model"], text), 5):
+            return HANDOFF_UNCONFIRMED
+        time.sleep(0.25)
+        if not ready(text) or not confirm("confirm", pid) or not ready(text):
+            return HANDOFF_UNCONFIRMED
+        send(pid, "\r")
+        return 0
+    finally:
+        kernel.FreeConsole()
+
+
+def confirm_action(stage, pid):
+    # A stopped Magpie host closes the input pipe. Never press Enter on EOF.
+    print(stage, pid, flush=True)
+    return sys.stdin.buffer.readline().strip() == b"ok"
+
+
 def main(saved, model, prompt, question=None):
     sid, separator, key = saved.parent.name.partition(".")
     if separator and not re.fullmatch(r"[0-9a-f]{24}", key):
@@ -1906,8 +1960,14 @@ def main(saved, model, prompt, question=None):
         return BUSY
     brief = json.loads(saved.read_text(encoding="utf-8"))
     title = brief.get("handoffTitle")
-    prefix = (title + " " if title else "") + "【Pirten 自动接续 " + sid + "】"
+    xingchi = bool(brief.get("xingchiProvider"))
+    tag = "【星驰 自动接续 " if xingchi else "【Pirten 自动接续 "
+    prefix = (title + " " if title else "") + tag + sid + "】"
     if brief["source"] != sid or not prompt.startswith(prefix):
+        return BUSY
+    # A Xingchi handoff can only open the exact thread already prepared by Codex.
+    successor = os.environ.get("PIRTEN_GUARD_SUCCESSOR")
+    if xingchi and (not successor or question or brief["xingchiProvider"] != os.environ.get("PIRTEN_GUARD_PROVIDER")):
         return BUSY
     locks = saved.parents[2] / "thread-writer-locks"
     rollout = source_rollout(saved.parents[2], sid)
@@ -1916,7 +1976,6 @@ def main(saved, model, prompt, question=None):
     version = rollout_version(rollout)
     if brief.get("sourceBytes", version[0]) != version[0]:
         return CHANGED
-    successor = os.environ.get("PIRTEN_GUARD_SUCCESSOR")
     marker = saved.parents[1] / (sid + ".waiting.json")
     resume = os.environ.get("PIRTEN_GUARD_RESUME")
     if successor and (not UUID.fullmatch(successor) or successor == sid or resume):
@@ -1982,7 +2041,7 @@ def main(saved, model, prompt, question=None):
             except ConsoleError as exc:
                 return io_failure(exc.stage, exc.code, before_input=True)
             # A draft taller than the window reads as unfocused or unknown.
-            if reason == NOT_EMPTY or (reason in (NOT_FOCUSED, LAYOUT) and draft_block(screen(), verified=True)):
+            if not xingchi and (reason == NOT_EMPTY or (reason in (NOT_FOCUSED, LAYOUT) and draft_block(screen(), verified=True))):
                 status = carry_draft(pid, locks, model, successor, still_current, sid, daemon=daemon, brief=brief,
                                      cut_file=saved.with_name("draft.cut"))
                 if status == NOT_EMPTY:
@@ -2013,7 +2072,10 @@ def main(saved, model, prompt, question=None):
 if __name__ == "__main__":
     question = sys.argv[4] if len(sys.argv) > 4 else None
     try:
-        status = main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], question)
+        if len(sys.argv) == 1 and os.environ.get("PIRTEN_GUARD_COMPACT") == "1":
+            status = compact_console(json.loads(sys.stdin.buffer.readline()), confirm_action)
+        else:
+            status = main(Path(sys.argv[1]), sys.argv[2], sys.argv[3], question)
     except ConsoleError as exc:
         status = io_failure(exc.stage, exc.code, before_input=not typing_claimed)
     except RuntimeError:

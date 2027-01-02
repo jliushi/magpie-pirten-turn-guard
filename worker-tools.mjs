@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { installedPlugin, magpieConfigDir } from './config.mjs'
+import { selectedProviders } from './handoff.mjs'
 import { Workers, WorkerError } from './workers.mjs'
 import { reportWorker } from './runtime.mjs'
 
@@ -17,7 +18,7 @@ async function settings() {
 const id = {type:'string', format:'uuid', description:'为每个任务生成不同的小写 UUID v4。重试必须使用同一编号。'}
 const task = {type:'string', minLength:1, maxLength:24000}
 const dispatch = {id, cwd:{type:'string', description:'已允许的项目内的工作目录绝对路径'},
-  model:{type:'string', description:'在守护中勾选的供应商 ID/模型名'},
+  model:{type:'string', description:'在 Pirten 守护中勾选的供应商 ID/模型名'},
   task:{...task, description:'完整任务、适用规则、最新修正和已有进度'},
   write:{type:'boolean', description:'仅当用户授权改代码且明确分配了修改任务才为 true，默认只读'}}
 const followUp = {id, requestId:{...id, description:'本次追加的唯一 UUID v4'}, text:task}
@@ -59,7 +60,7 @@ export default async function workerPlugin() {
         if (id !== undefined) return service.act(id, 'status', {history})
         const options = await settings()
         return {configured:Boolean(options?.workerRoot), write:Boolean(options?.workerRoot && options.workerWrite),
-          providers:options?.providers ?? [options?.provider ?? 'pirten']}
+          providers:[...selectedProviders(options)]}
       })),
     wait_workers:tool('等待全部、任一任务结束或进度更新。需要主代理答复时提前返回 needs-input。超时后任务继续。',
       {ids:{type:'array', items:id, minItems:1, maxItems:8}, timeoutMs,

@@ -15,6 +15,13 @@ const macSwitches = ['orca', 'followCodexHost', 'groupHandoff', 'usageMonitor']
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
+const nativeFailures = document.querySelector('#nativeFailures')
+const xingchiEnabled = document.querySelector('#xingchiEnabled')
+const xingchiStrategy = document.querySelector('#xingchiStrategy')
+const xingchiContinue = document.querySelector('#xingchiContinue')
+const xingchiFallback = document.querySelector('#xingchiFallback')
+const xingchiStatus = document.querySelector('#xingchi-status')
+const resumeXingchi = document.querySelector('#resumeXingchi')
 const protectTools = document.querySelector('#protect-tools')
 const rewriteToolCalls = document.querySelector('#rewrite-tool-calls')
 const rewriteReplies = document.querySelector('#rewrite-replies')
@@ -29,9 +36,14 @@ const workerRoot = document.querySelector('#workerRoot')
 const workerWrite = document.querySelector('#workerWrite')
 const idleReview = document.querySelector('#idleReview')
 const reviewRepo = document.querySelector('#reviewRepo')
-const providers = document.querySelector('#providers')
-const availableProviders = document.querySelector('#available-providers')
-const providerChoices = document.querySelector('#provider-choices')
+// Both selectors use the same Magpie response. Selection moves an ID between
+// guards in a single saved options object, including on slow or failed saves.
+const providerGroups = [
+  {key: 'providers', name: 'Pirten', selected: document.querySelector('#providers'),
+    available: document.querySelector('#available-providers'), choices: document.querySelector('#provider-choices')},
+  {key: 'xingchiProviders', name: '星驰', selected: document.querySelector('#xingchi-providers'),
+    available: document.querySelector('#xingchi-available-providers'), choices: document.querySelector('#xingchi-provider-choices')}
+].filter(group => group.selected && group.available && group.choices)
 const providerStatus = document.querySelector('#provider-status')
 const retryProviders = document.querySelector('#retry-providers')
 const delay = document.querySelector('#delay')
@@ -91,6 +103,15 @@ const deliveryIssues = {
 
 // Outcomes kept per conversation, each with what the user can do about it.
 const outcomes = {
+  'compact-unavailable': () => '星驰原会话暂时无法由插件控制。请在原会话使用 /compact。',
+  'compact-window': () => '星驰原窗口有草稿或无法确认输入状态。请检查原会话，必要时使用 /compact。',
+  'compact-settings': () => '原会话的供应商、模型或权限与记录不符，已暂停本次操作。',
+  'compact-unconfirmed': () => '星驰原生压缩或继续任务的结果尚未确认，请查看原会话。',
+  'compact-failed': () => '星驰原生压缩失败，请在 Codex 原会话查看原因。',
+  'compact-ready': () => '星驰原会话已压缩，可以继续输入。',
+  'compact-resumed': () => '星驰原会话已压缩，Codex 已接收继续任务的消息。',
+  'compact-resume-failed': () => '星驰原会话已压缩，继续任务时再次失败。请在原会话查看原因。',
+  'compact-queued': () => '星驰原会话已压缩。继续任务的消息已排队，在官方 Codex 打开原会话后执行。',
   'handoff-started': () => '已发送接续消息，可在新会话查看进度。',
   'group-preparing': () => '正在核对群成员交接，等待新会话读取摘要和补投消息。',
   'group-confirming': () => '已提交群成员切换，正在核对成员绑定和消息回执。请勿重复派发。',
@@ -287,6 +308,25 @@ function renderManual(current, paused) {
       '只显示过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。'
 }
 
+const xingchiStates = {
+  listening: '正在监听星驰守护选中的 Magpie 供应商',
+  'waiting-client': '原会话正由 Codex 窗口占用，正在等待控制权。',
+  compacting: 'Codex 正在原会话压缩上下文…',
+  resuming: '压缩已完成，正在原会话继续任务…',
+  waiting: '等待 Codex 创建本地会话',
+  missing: '请为星驰守护选择 Magpie 供应商。',
+  blocked: '星驰守护已暂停。请先处理历史校验或账号限制，再恢复。',
+  unavailable: '暂时无法读取 Magpie 配置、用量或 Codex 会话信息，正在重试。',
+  removed: '星驰守护选中的供应商在 Magpie 中已不可用。',
+  scope: '请在接续范围中勾选会话轮数上限和需要守护的客户端。'
+}
+
+const xingchiDelivery = {
+  auto: '星驰由官方 Codex 打开接续对话。打开失败时保留排队消息。',
+  background: '星驰只排队。手动打开接续对话后，Codex 才开始执行。',
+  window: '星驰优先在原窗口打开已准备的会话。终端草稿保留在原处。'
+}
+
 const workerStates = {starting:'准备中', running:'运行中', cancelling:'停止中', continuing:'接续中',
   'review-wait':'等待补审', 'needs-input':'等待主代理答复',
   completed:'已完成', failed:'失败', cancelled:'已取消', interrupted:'需核实'}
@@ -325,7 +365,23 @@ function renderStatus() {
   const ids = selected()
   const age = Date.now() - runtime?.at
   const current = age >= -5000 && age < 65000
-  const paused = active && options.stopOnRejection !== false &&
+  const xingchi = active && options.xingchiEnabled === true
+  const assigned = selected('xingchiProviders')
+  let xingchiState = xingchi && current && runtime?.xingchi
+  if (!assigned.size) xingchiState = 'missing'
+  else if (providerIds && ![...assigned].some(id => providerIds.has(id))) xingchiState = 'removed'
+  else if ((Array.isArray(options.targets) && !options.targets.some(id => ['cli','shared','desktop','exec'].includes(id))) ||
+      (options.triggers && !options.triggers.includes('turn'))) xingchiState = 'scope'
+  else if (!providerIds) xingchiState = 'unavailable'
+  if (xingchiStatus) {
+    xingchiStatus.hidden = !xingchi
+    xingchiStatus.textContent = xingchi ? xingchiStates[xingchiState] || '等待星驰守护启动' : ''
+  }
+  if (resumeXingchi) {
+    resumeXingchi.hidden = !xingchi || xingchiState !== 'blocked'
+    resumeXingchi.disabled = resumeXingchi.hidden || fields.disabled
+  }
+  const paused = active && ids.size > 0 && options.stopOnRejection !== false &&
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
   renderWorkers(current)
@@ -342,12 +398,22 @@ function renderStatus() {
   if (!active) label = '已关闭'
   else if (paused) label = current ? '已暂停' : '上次记录为暂停'
   else if (options.targets?.length === 0 || options.triggers?.length === 0) label = '未选择接续范围'
+  else if (!ids.size && xingchi) label = ({listening:'正在监控', compacting:'正在压缩', resuming:'正在继续',
+    'waiting-client':'等待原会话', blocked:'已暂停', missing:'未选择供应商', removed:'供应商不可用',
+    scope:'未选择接续范围', unavailable:'状态未知'})[xingchiState] || '待命'
   else if (!ids.size) label = '未选择供应商'
   else if (providerIds && ![...ids].some(id => providerIds.has(id))) label = '供应商不可用'
   else if (runtime === undefined) label = ''
   else if (!current || runtime.stop === null || !providerIds) label = '状态未知'
   else if (!runtime.watching) label = '待命'
-  state.dataset.state = paused ? 'paused' : label === '正在监控' ? 'live' : 'neutral'
+  if (xingchi && ids.size) {
+    if (paused) label = 'Pirten ' + label
+    else if (xingchiState === 'blocked') label = '星驰已暂停'
+    else if (xingchiState === 'compacting') label = '星驰正在压缩'
+    else if (xingchiState === 'resuming') label = '星驰正在继续'
+    else if (label && (label !== '正在监控' || xingchiState !== 'listening')) label = 'Pirten ' + label
+  }
+  state.dataset.state = paused || (xingchi && xingchiState === 'blocked') ? 'paused' : label === '正在监控' ? 'live' : 'neutral'
   if (state.textContent !== label) state.textContent = label
 }
 
@@ -412,13 +478,94 @@ for (const [index, tab] of tabs.entries()) {
   })
 }
 
-function selected() {
-  return new Set(Array.isArray(options.providers) ? options.providers : [options.provider].filter(Boolean))
+function selected(key = 'providers') {
+  const star = new Set(Array.isArray(options.xingchiProviders) ? options.xingchiProviders : [])
+  if (key === 'xingchiProviders') return star
+  const ids = Array.isArray(options.providers) ? options.providers : [options.provider].filter(Boolean)
+  return new Set(ids.filter(id => !star.has(id)))
+}
+
+function renderProviders(group) {
+  const {key, selected: assigned, available, choices} = group
+  const ids = selected(key)
+  const other = providerGroups.find(item => item !== group)
+  const reserved = selected(other?.key ?? 'xingchiProviders')
+  for (const button of [...assigned.querySelectorAll('button'), ...available.querySelectorAll('button')]) {
+    const {provider: id, label} = button.dataset
+    const active = ids.has(id)
+    const move = other && !active && reserved.has(id)
+    button.textContent = move ? label + ' · 从' + other.name + '移入' : label
+    if (move) button.dataset.assigned = other.name
+    else delete button.dataset.assigned
+    button.hidden = !active && (!providerIds?.has(id) || (!other && reserved.has(id)))
+    button.setAttribute('aria-pressed', String(active))
+    const list = active ? assigned : available
+    if (button.parentElement !== list) list.append(button)
+  }
+  const summary = choices.querySelector('summary')
+  if (summary) summary.textContent = assigned.childElementCount ? '添加供应商' : '选择供应商'
+  choices.hidden = ![...available.querySelectorAll('button')].some(button => !button.hidden)
+  if (choices.hidden) choices.open = false
+}
+
+async function selectProvider(group, button) {
+  const id = button.dataset.provider
+  const pirten = selected()
+  const star = selected('xingchiProviders')
+  const pickingStar = group.key === 'xingchiProviders'
+  const ids = pickingStar ? star : pirten
+  const add = !ids.delete(id)
+  if (add) {
+    if (!providerIds?.has(id)) return
+    ids.add(id)
+    if (pickingStar) pirten.delete(id)
+    else star.delete(id)
+  }
+  const next = {...options, providers: [...pirten]}
+  delete next.provider
+  if (pickingStar || options.xingchiProviders !== undefined) {
+    next.xingchiProviders = [...star]
+    const since = {...options.xingchiProviderSince}
+    if (pickingStar && add) since[id] = Date.now()
+    if (!star.has(id)) delete since[id]
+    if (Object.keys(since).length) next.xingchiProviderSince = since
+    else delete next.xingchiProviderSince
+  }
+  if (!pickingStar && next.idleReview && !next.reviewSince && pirten.size) next.reviewSince = Date.now()
+  await save(next)
+  if (button.parentElement === group.available && !group.choices.open) {
+    group.choices.querySelector('summary')?.focus()
+  } else button.focus()
 }
 
 function render() {
   editor?.render(options)
   enabled.checked = options.enabled !== false
+  // The desktop can still have a frame from the single-selector version.
+  if (nativeFailures) {
+    nativeFailures.checked = options.nativeFailures !== false
+    nativeFailures.disabled = !enabled.checked
+  }
+  if (xingchiEnabled) {
+    xingchiEnabled.checked = options.xingchiEnabled === true
+    xingchiEnabled.disabled = !enabled.checked
+  }
+  const compact = options.xingchiStrategy !== 'handoff'
+  const strategyName = document.querySelector('#xingchi-strategy-name')
+  if (strategyName) strategyName.textContent = compact ? '原会话原生压缩' : '新会话接续'
+  if (xingchiEnabled && xingchiStrategy && xingchiContinue && xingchiFallback) {
+    document.querySelector('#xingchi-options').hidden = !xingchiEnabled.checked
+    document.querySelector('#xingchi-compact-options').hidden = !compact
+    xingchiStrategy.value = compact ? 'compact' : 'handoff'
+    xingchiStrategy.disabled = !enabled.checked || !xingchiEnabled.checked
+    xingchiContinue.checked = options.xingchiContinue !== false
+    xingchiContinue.disabled = xingchiStrategy.disabled || !compact
+    xingchiFallback.checked = options.xingchiFallback === true
+    xingchiFallback.disabled = xingchiStrategy.disabled || !compact
+    document.querySelector('#xingchi-action').textContent = compact
+      ? '确认轮数到限后，自动调用 Codex 原生 /compact。每个失败轮次最多一次。'
+      : '用本地交接文件在新会话继续，按下方接续方式打开。'
+  }
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
   continueSubagents.checked = options.continueSubagents === true
@@ -468,19 +615,19 @@ function render() {
   if (deliveryMode) {
     deliveryMode.value = Object.hasOwn(modeHelp, options.deliveryMode) ? options.deliveryMode : 'auto'
     deliveryMode.disabled = !enabled.checked
-    document.querySelector('#delivery-help').textContent = modeHelp[deliveryMode.value]
+    const gatewayHelp = document.querySelector('#delivery-help')
+    gatewayHelp.textContent = modeHelp[deliveryMode.value]
+    gatewayHelp.hidden = xingchiEnabled?.checked && !selected().size
+    const xingchiHelp = document.querySelector('#xingchi-delivery')
+    if (xingchiHelp) {
+      xingchiHelp.hidden = !xingchiEnabled?.checked
+      const compactHelp = deliveryMode.value === 'background'
+        ? '星驰只通过后台压缩。原窗口独占会话时，等待它释放会话。'
+        : '星驰优先通过后台压缩。Windows 独占会话需确认原窗口和空输入框。'
+      xingchiHelp.textContent = compact ? compactHelp : xingchiDelivery[deliveryMode.value]
+    }
   }
-  const ids = selected()
-  for (const button of [...providers.querySelectorAll('button'), ...availableProviders.querySelectorAll('button')]) {
-    const active = ids.has(button.dataset.provider)
-    button.setAttribute('aria-pressed', String(active))
-    const list = active ? providers : availableProviders
-    if (button.parentElement !== list) list.append(button)
-  }
-  const summary = providerChoices.querySelector('summary')
-  if (summary) summary.textContent = providers.childElementCount ? '添加供应商' : '选择供应商'
-  providerChoices.hidden = availableProviders.childElementCount === 0
-  if (providerChoices.hidden) providerChoices.open = false
+  for (const group of providerGroups) renderProviders(group)
   renderStatus()
 }
 
@@ -489,31 +636,22 @@ function showProviders(list) {
   for (const item of list || []) {
     if (typeof item?.id !== 'string' || !/^[a-z0-9][\w.-]*$/i.test(item.id)) continue
     const name = typeof item.name === 'string' ? item.name.trim() : ''
-    choices.set(item.id, name && name.toLowerCase() !== item.id.toLowerCase() ? `${name}（${item.id}）` : item.id)
+    choices.set(item.id, name && name.toLowerCase() !== item.id.toLowerCase() ? name + '（' + item.id + '）' : item.id)
   }
   providerIds = list ? new Set(choices.keys()) : undefined
-  for (const id of selected()) if (!choices.has(id)) choices.set(id, id)
-  availableProviders.replaceChildren()
-  providers.replaceChildren(...Array.from(choices, ([id, name]) => {
-    const button = document.createElement('button')
-    button.type = 'button'
-    button.dataset.provider = id
-    button.textContent = name
-    button.addEventListener('click', async () => {
-      const ids = selected()
-      if (!ids.delete(id)) ids.add(id)
-      const next = { ...options, providers: [...ids] }
-      if (next.idleReview && !next.reviewSince && ids.size) next.reviewSince = Date.now()
-      delete next.provider
-      await save(next)
-      if (button.parentElement === availableProviders && !providerChoices.open) {
-        providerChoices.querySelector('summary').focus()
-      } else {
-        button.focus()
-      }
-    })
-    return button
-  }))
+  for (const group of providerGroups) {
+    const items = new Map(choices)
+    for (const id of selected(group.key)) if (!items.has(id)) items.set(id, id)
+    group.available.replaceChildren()
+    group.selected.replaceChildren(...Array.from(items, ([id, label]) => {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.dataset.provider = id
+      button.dataset.label = label
+      button.addEventListener('click', () => selectProvider(group, button))
+      return button
+    }))
+  }
   render()
   return providerIds?.size
 }
@@ -594,6 +732,16 @@ fields.addEventListener('change', event => {
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
     delaySeconds: Number(delay.value), stopOnRejection: stopOnRejection.checked }
   if (!onMac) delete next.tabMode
+  if (nativeFailures && (options.nativeFailures !== undefined || !nativeFailures.checked)) next.nativeFailures = nativeFailures.checked
+  if (xingchiEnabled && (options.xingchiEnabled !== undefined || xingchiEnabled.checked)) next.xingchiEnabled = xingchiEnabled.checked
+  if (xingchiEnabled?.checked && xingchiStrategy && xingchiContinue && xingchiFallback) {
+    next.xingchiStrategy = xingchiStrategy.value === 'handoff' ? 'handoff' : 'compact'
+    next.xingchiContinue = xingchiContinue.checked
+    next.xingchiFallback = xingchiFallback.checked
+  }
+  if (enabled.checked && xingchiEnabled?.checked && (!options.xingchiEnabled || options.enabled === false)) {
+    next.xingchiSince = Date.now()
+  }
   if (rewriteToolCalls) next.rewriteToolCalls = rewriteToolCalls.checked
   if (deliveryMode && (options.deliveryMode || deliveryMode.value !== 'auto')) next.deliveryMode = deliveryMode.value
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
@@ -613,6 +761,10 @@ fields.addEventListener('change', event => {
 })
 retryProviders.addEventListener('click', loadProviders)
 resumeStopped.addEventListener('click', () => save({ ...options, resumeAfterStop: Date.now() }))
+resumeXingchi?.addEventListener('click', () => {
+  const at = Date.now()
+  return save({...options, xingchiSince: at, xingchiResumeAfter: at})
+})
 if (onMac) {
   manualSource.addEventListener('change', renderStatus)
   manualResume.addEventListener('click', async () => {

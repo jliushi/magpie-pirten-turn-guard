@@ -531,6 +531,8 @@ export function onProvider(body, ctx) {
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider ?? 'pirten']
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || typeof body !== 'object') return
+  if (Array.isArray(options.xingchiProviders) && options.xingchiProviders.includes(id)) return
+  if (/^https?:\/\/(?:api\.)?xingchiapi\.com(?:[:/]|$)/i.test(ctx.provider.origin || '')) return
   const input = Array.isArray(body.input) ? body.input : []
   let converted = false
   if (paths) visitImages(input, (part, parts, index) => {

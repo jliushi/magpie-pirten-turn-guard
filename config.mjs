@@ -5,6 +5,14 @@ export function magpieConfigDir(home = os.homedir(), env = process.env) {
   return path.join(env.XDG_CONFIG_HOME || path.join(home, '.config'), 'magpie')
 }
 
+export function providerIds(ids) {
+  return new Set(Array.isArray(ids) ? ids.filter(id => typeof id === 'string' && /^[a-z0-9][\w.-]*$/i.test(id)) : [])
+}
+
+export function xingchiProviders(options) {
+  return providerIds(options?.xingchiProviders)
+}
+
 export const defaultPrompt = '请用 UTF-8 读取「{brief}」。按 user 的要求和最新修正继续，用工作区文件及 Git 状态核对进度。不要为接续读取或输出旧会话原始日志。保留已有修改，遵守原授权，避免重复提交、发送或部署。已完成则直接报告。'
 export const defaultChildPrompt = '这些子代理被供应商拒绝后中断：{children}。仍需要的任务请派新的子代理完成，让它用 UTF-8 读取对应文件了解任务和进度；文件里没有任务原文时，按你掌握的原任务交代。已经另派、已经做完或不再需要的直接说明，不要重做。保留已有修改，遵守原授权，避免重复提交、发送或部署。'
 export const defaultHandoffRetentionHours = 24
@@ -67,5 +75,6 @@ export function installedPlugin(plugins, folder) {
   // Prefer this exact local install when the GitHub copy is also listed.
   const local = plugins?.find(item => typeof item?.spec === 'string' && path.isAbsolute(item.spec) &&
     resolved(item.spec) === resolved(folder))
-  return local || plugins?.find(item => typeof item?.spec === 'string' && item.spec.toLowerCase() === github)
+  return local || plugins?.find(item => typeof item?.spec === 'string' &&
+    (item.spec.toLowerCase() === github || item.spec.toLowerCase().startsWith(github + '#')))
 }
