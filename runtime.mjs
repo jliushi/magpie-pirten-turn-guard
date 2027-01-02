@@ -65,12 +65,12 @@ export async function readNotices(home, now = Date.now()) {
   return found.sort((a, b) => b.at - a.at)
 }
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, requestAt, responseAt,
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, requestAt, responseAt, xingchi,
     history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
   const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown,
-    requestAt, responseAt, history}))
+    requestAt, responseAt, history, xingchi}))
     .toString('base64')
   const tmp = path.join(folder, 'runtime.' + process.pid + '.' + Date.now() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})

@@ -1893,6 +1893,32 @@ class ResumeReplay(unittest.TestCase):
     def resume(self):
         return tab.resume_successor(42, self.locks, MODEL, SUCCESSOR, lambda: True)
 
+    def test_direct_handoff_only_opens_the_verified_successor_and_leaves_drafts_alone(self):
+        sid = SUCCESSOR[:-1] + '5'
+        prompt = '【星驰 自动接续 ' + sid + '】离线回放'
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            saved = root / 'pirten-handoff' / sid / 'brief.json'
+            saved.parent.mkdir(parents=True)
+            saved.write_text(json.dumps({'source':sid, 'directProvider':'xc'}), encoding='utf8')
+            source = root / 'source.jsonl'
+            source.touch()
+            env = {'PIRTEN_GUARD_PROVIDER':'xc'}
+            with patch.dict(tab.os.environ, env, clear=True):
+                self.assertEqual(tab.main(saved, 'gpt-5.4', prompt), tab.BUSY)
+            env['PIRTEN_GUARD_SUCCESSOR'] = SUCCESSOR
+            with patch.dict(tab.os.environ, env, clear=True), patch.object(tab, 'kernel', Mock()), \
+                    patch.object(tab, 'source_rollout', return_value=source), patch.object(tab, 'codex_owner', return_value=42), \
+                    patch.object(tab, 'wait_for_composer', side_effect=[tab.NOT_EMPTY,0]), \
+                    patch.object(tab, 'report_frame'), patch.object(tab, 'carry_draft') as carry, \
+                    patch.object(tab, 'resume_successor', return_value=0) as resume:
+                self.assertEqual(tab.main(saved, 'gpt-5.4', prompt), tab.NOT_EMPTY)
+                carry.assert_not_called()
+                resume.assert_not_called()
+                self.assertEqual(tab.main(saved, 'gpt-5.4', prompt), 0)
+                self.assertEqual(resume.call_args.args[3], SUCCESSOR)
+                self.assertEqual(self.sent, [])
+
     def test_resume_never_uses_another_limited_writer_in_the_same_console(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

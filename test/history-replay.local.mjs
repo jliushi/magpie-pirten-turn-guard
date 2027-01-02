@@ -639,6 +639,7 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
     await mkdir(path.join(root,'page'))
     const manifest = JSON.parse(await readFile(path.join(import.meta.dirname, '../package.json'), 'utf8'))
     for (const name of manifest.files.filter(name => name.endsWith('.mjs'))) {
+      await mkdir(path.dirname(path.join(root,name)), {recursive:true})
       await copyFile(path.join(import.meta.dirname, '..', name), path.join(root, name))
     }
     const options = {enabled:true, providers:slow.map(r => r.provider)}
@@ -664,16 +665,19 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
       writeFileSync(file, '')
       const cursor = () => JSON.parse(readFileSync('pirten-handoff/usage-cursor.json','utf8'))
       const rows = JSON.parse(readFileSync('input.json','utf8'))
-      let now = Date.parse(rows[0].t), tick, scheduled = 0
+      let now = Date.parse(rows[0].t), scheduled = 0
       Date.now = () => now
+      const timers = new Map()
       globalThis.setInterval = (cb, ms) => {
-        if (ms === 1000) tick = cb
-        return {unref() {}}
+        const timer = {unref() {}}
+        if (ms === 1000) timers.set(timer,cb)
+        return timer
       }
-      globalThis.clearInterval = () => { tick = undefined }
+      globalThis.clearInterval = timer => timers.delete(timer)
+      const tick = () => Promise.all([...timers.values()].map(callback=>callback()))
       globalThis.setTimeout = () => { scheduled++ }
       const {onRequest, onResponse} = await import('./pirten.hooks.mjs')
-      assert.equal(typeof tick, 'function')
+      assert.ok(timers.size)
       for (let i=0; i<200; ++i) {
         try { if (cursor().offset === 0) break } catch {}
         await wait(5)
@@ -682,7 +686,7 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
       for (const [index, row] of rows.entries()) {
         now = Date.parse(row.t) + 1200001
         await tick()
-        assert.equal(typeof tick, 'function')
+        assert.ok(timers.size)
         now = Date.parse(row.t) + row.ms
         const ctx = {protocol:'responses', agent:'pirten_guard', session:row.session, state:{}, success:false}
         onRequest({},ctx)

@@ -6,7 +6,8 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
-import { branchPrompt, findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
+import { branchPrompt, digest, findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
+import { directXingchi } from './xingchi.mjs'
 
 const run = promisify(execFile)
 export const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -150,7 +151,7 @@ export function sandboxFor(policy) {
 
 // The settings readHandoff chose: the failed turn's, with the user's later choices.
 function threadOptions(turn, cwd, desktop) {
-  const provider = desktop?.modelProvider || 'magpie'
+  const provider = turn.directProvider || desktop?.modelProvider || 'magpie'
   const prior = turn.applied || {}
   const policy = sandboxFor(turn.sandbox_policy)
   const model = turn.model
@@ -229,7 +230,7 @@ function checkThread(response, options, id) {
 // Read the settings persisted by Codex itself. Some versions report serviceTier=null
 // over RPC even when the thread has an explicit priority tier in its rollout.
 // Returns the cosmetic settings that did not stick.
-async function checkPersisted(home, thread, turn, update, provider = 'magpie') {
+async function checkPersisted(home, thread, turn, update, provider = turn.directProvider || 'magpie') {
   const file = await findRollout(home, thread)
   if (!file) profileError('settings')
   let applied, context
@@ -284,8 +285,15 @@ const noted = new Set()
 async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   // Cold resume, with no settings overrides and no queued input, exposes defaults
   // that would otherwise silently replace the original policy on desktop.
-  const resumed = await open(codex, environment(home), server =>
-    server.call('thread/resume', {threadId: thread, excludeTurns: true}))
+  const resumed = await open(codex, environment(home), async server => {
+    if (turn.directProvider) {
+      await checkDirectRoute(server, turn, options.start.cwd)
+      // Loading a queued thread would start a model turn on this helper.
+      const queue = await server.call('thread/queue/list', {threadId: thread})
+      if (queue?.data?.length !== 0 || queue.nextCursor) throw new Error('session-changed')
+    }
+    return server.call('thread/resume', {threadId: thread, excludeTurns: true})
+  })
   checkThread(resumed, options, thread)
   if (!same(resumed.disabledPluginIds ?? [], options.update.disabledPluginIds)) profileError('plugins')
   if (options.update.permissions && resumed.activePermissionProfile?.id !== options.update.permissions) {
@@ -300,10 +308,17 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   }
 }
 
+async function checkDirectRoute(server, turn, cwd) {
+  if (!turn.directProvider) return
+  const {config} = await server.call('config/read', {cwd, includeLayers: false})
+  if (!directXingchi(config, turn.directProvider)) profileError('direct-provider')
+}
+
 export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop}, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
   const options = threadOptions(turn, cwd, desktop)
   const thread = await open(codex, environment(home), async server => {
+    await checkDirectRoute(server, turn, cwd)
     // On a retry the caller has already checked that no message is queued.
     // Never start another thread once the server supplied a usable ID.
     const response = existing
@@ -313,7 +328,12 @@ export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTa
     if (!existing && threadId.test(id)) await saveTarget?.(id, true)
     checkThread(response, options, id)
     if (existing && response.thread.turns?.length) throw new Error('session-changed')
-    if (!existing) {
+    if (turn.directProvider) {
+      // A named, empty thread persists across Codex restarts. Its first item
+      // will be the ordinary handoff prompt consumed by the official client.
+      if (!title) profileError('title')
+      await title(server, id)
+    } else if (!existing) {
       await server.call('thread/inject_items', {threadId: id, items: [
         {type: 'message', role: 'developer', content: [{type: 'input_text', text: marker}]}]})
       // Only a convenience: a failure here must not stop the handoff.
@@ -414,7 +434,10 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   }
   if (!codex) throw new Error('app-server-missing')
   let thread = prior?.thread
-  const inspect = () => open(codex, env, server => queueState(server, thread, source))
+  const inspect = () => open(codex, env, async server => {
+    await checkDirectRoute(server, turn, brief.cwd)
+    return queueState(server, thread, source)
+  })
   const started = () => handoffStarted(home, thread, source)
   const allowed = async () => !current || await current()
   async function cancel() {
@@ -455,6 +478,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   async function requeue() {
     if (await started()) return false
     return open(codex, env, async server => {
+      await checkDirectRoute(server, turn, brief.cwd)
       const {matches, foreign} = await waitingMessage(server)
       return !foreign && matches.length === 1
     })
@@ -470,10 +494,20 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     thread = id
     await remember(false, false, initializing)
   }
-  const prepared = () => ({thread, started: false, cancel, activate, requeue})
+  const prepared = () => ({thread, started: false, cancel, requeue, ...(!turn.directProvider && {activate})})
   // The terminal helper finds a shared tab by the name in its status line.
   // Generated titles often repeat along a chain of handoffs.
   const title = async (server, id) => {
+    if (turn.directProvider) {
+      const original = await server.call('thread/read', {threadId: source, includeTurns: false})
+      if (original.thread?.id !== source || original.thread.modelProvider !== turn.directProvider ||
+          !samePath(original.thread.cwd, brief.cwd)) profileError('source')
+      const base = (original.thread.name || '原会话').replace(/[\r\n]/g, ' ').trim()
+      const priorName = /^接续(\d*)(.+)$/.exec(base)
+      const next = priorName ? '接续' + (Number(priorName[1] || 1) + 1) + priorName[2] : '接续' + base
+      await server.call('thread/name/set', {threadId: id, name: Array.from(next).slice(0, 82).join('')})
+      return
+    }
     if (surface === 'desktop' && desktop) {
       await server.call('thread/name/set', {threadId: id,
         name: 'Pirten 接续 · ' + (path.basename(brief.cwd) || 'Codex').slice(0, 70) + ' · ' + source.slice(-6)})
@@ -531,7 +565,8 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, desktop), open)
   }
   await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
-  await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key}), {mode: 0o600})
+  await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key,
+    ...(turn.directProvider && {directProvider: turn.directProvider, promptDigest: digest(prompt)})}), {mode: 0o600})
   async function remember(submitted, cancelled = false, initializing = false, resubmitted = false, acked = false) {
     const tmp = saved + '.' + process.pid + '.tmp'
     await writeFile(tmp, JSON.stringify({thread, turn: turn.turn_id, submitted, cancelled, initializing,
@@ -541,6 +576,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   let attempted = false
   try {
     await open(codex, env, async server => {
+      await checkDirectRoute(server, turn, brief.cwd)
       const {matches, branches, foreign} = await queueState(server, thread, source)
       if (foreign || matches.length || branches.length > (desktop?.askBranch ? 1 : 0)) throw new Error('queue-conflict')
       if (desktop?.askBranch && !branches.length) {

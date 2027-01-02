@@ -874,7 +874,8 @@ def config(folder, home=None):
                     providers = []
             except FileNotFoundError:
                 pass
-        return since, set(providers), (opts.get("reviewRepo") or "").strip()
+        selected = {name for name in providers if name.lower() not in {"xc", "xingchi", "xingchiapi"}}
+        return since, selected, (opts.get("reviewRepo") or "").strip()
 
 
 def log(tid, status):

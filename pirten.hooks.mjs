@@ -27,6 +27,7 @@ import { continuation, inScope, installedPlugin } from './config.mjs'
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
+import { createNativeGuard } from './codex-watcher.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
 const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
@@ -269,7 +270,8 @@ export function savedSwitch(plugins, folder) {
   const options = plugin.options || {}
   const providers = selectedProviders(options)
   const preferences = continuation(options)
-  return (provider, request) => options.enabled !== false && providers.has(provider) && inScope(preferences, request)
+  return (provider, request) => options.enabled !== false && providers.has(provider) && inScope(preferences, request) &&
+    (!request?.nativeError || options.nativeFailures !== false)
 }
 
 function savedOn(provider, request) {
@@ -304,15 +306,16 @@ async function reportSubagents(request, status) {
 }
 
 function selected(provider, request) {
-  return settings.enabled && settings.providers.has(provider) && inScope(settings.preferences, request)
+  return settings.enabled && settings.providers.has(provider) && inScope(settings.preferences, request) &&
+    (!request?.nativeError || settings.nativeFailures)
 }
 
 function schedule(request) {
-  if (!selected(request.provider, request)) return watcher?.complete(request)
-  // A different turn in the same source session can fail while this one is
-  // still opening. The on-disk turn lock also deduplicates across hosts.
-  const key = requestKey(request)
-  const origin = watcher
+  // Only a usage row owns a cursor entry. Native and usage timestamps can
+  // differ, so both ultimately claim the same on-disk source/turn lock.
+  const key = request.nativeError ? request.id + ':native:' + request.turn : requestKey(request)
+  const origin = request.nativeError ? undefined : watcher
+  if (!selected(request.provider, request)) return origin?.complete(request)
   if (pending.has(key) || running.has(key)) return
   const delay = request.retry ? retryDelay(request.retry, request.reason) : handoffDelay(request.ended, settings.delaySeconds)
   const task = setTimeout(async () => {
@@ -344,7 +347,7 @@ function schedule(request) {
       if (!request.child && !request.followChild) {
         status = await transfer(home, {...attempt, signal: job.controller.signal, deliveryMode: settings.deliveryMode,
           resumeAfterStop: settings.resumeAfterStop, stopOnRejection: settings.stopOnRejection,
-          onScope: scope => { job.scope = scope },
+          onScope: scope => { job.scope = {...scope, nativeError: request.nativeError} },
           active: () => !job.controller.signal.aborted && selected(request.provider, job.scope) &&
             savedOn(request.provider, job.scope)})
       }
@@ -492,6 +495,7 @@ function configure(options) {
   const changed = settings?.scope !== scope
   settings = {
     providers, preferences, scope,
+    nativeFailures: options?.nativeFailures !== false,
     historyViewer: options?.historyViewer === true,
     archiveOriginal: options?.archiveOriginal === true,
     deliveryMode: deliveryMode(options),
@@ -621,5 +625,22 @@ if (process.versions.bun && (refreshStatus || macGuard)) {
     const options = installedOptions(plugins, folder)
     if (options && macGuard) void macGuard.start(options).catch(logError)
     else if (options) configure(options)
+    if (options) {
+      // Start on host load. A direct session will never reach onRequest.
+      const guard = createNativeGuard(home, {
+        options() {
+          const saved = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
+          return installedOptions(saved.plugins, folder)
+        },
+        gateway: macGuard ? undefined : schedule,
+        status(value) { observed.xingchi = value; refreshStatus?.() },
+        report(id, outcome) {
+          panel.invalidate()
+          console.info('[pirten-handoff] xingchi', id.slice(0, 8), outcome)
+          refreshStatus?.()
+        }
+      })
+      guard.start()
+    }
   } catch (error) { logError(error) }
 }

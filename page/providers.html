@@ -16,7 +16,7 @@
       <h1>Pirten百轮守护</h1>
       <span id="runtime-state" role="status"></span>
     </header>
-    <p class="intro">供应商返回 HTTP 400 且本轮失败时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置，接续会消耗额度。</p>
+    <p class="intro">Pirten 返回 HTTP 400 且本轮失败，或星驰明确提示会话到限时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置，接续会消耗额度。</p>
     <div id="pathway" hidden>
       <span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
     </div>
@@ -48,7 +48,7 @@
     </section>
     <fieldset disabled>
       <section class="provider-settings" aria-labelledby="provider-title">
-        <h2 id="provider-title">监控供应商 <small>可多选</small></h2>
+        <h2 id="provider-title">Magpie 供应商 <small>可多选</small></h2>
         <div id="providers" class="provider-list" role="group" aria-labelledby="provider-title"></div>
         <details id="provider-choices" class="provider-choices" hidden>
           <summary>选择供应商</summary>
@@ -62,6 +62,22 @@
           <span>自动接续主会话和子代理</span>
           <input id="enabled" type="checkbox" role="switch">
         </label>
+        <div class="windows native-setting">
+          <label>
+            <span>用 Codex 原生失败记录补接</span>
+            <input id="nativeFailures" type="checkbox" role="switch" aria-describedby="native-help" checked>
+          </label>
+          <small id="native-help">用量记录漏记时，核对所选供应商的主会话。只有本轮明确记录 HTTP 400 和到限原因才接续。</small>
+        </div>
+        <div class="native-setting">
+          <label>
+            <span>星驰守护 · 官方 Codex 直连</span>
+            <input id="xingchiEnabled" type="checkbox" role="switch" aria-describedby="xingchi-help xingchi-status">
+          </label>
+          <small id="xingchi-help">先在官方 Codex 配置星驰直连。守护只读本机失败记录，确认轮数到限后新开会话。请勿通过 Magpie 转发星驰。</small>
+          <p id="xingchi-status" role="status" hidden></p>
+          <button id="resumeXingchi" type="button" hidden>恢复星驰守护</button>
+        </div>
         <p class="mac">Mac 终端默认通过 App Server 接续。使用原标签页时可安装 Python 3，再从插件目录运行 <code>sh bin/codex-guard</code>。</p>
         <div class="mac manual-handoff">
           <div class="manual-row">
@@ -130,6 +146,7 @@
           </select>
         </label>
         <small id="delivery-help"></small>
+        <small id="xingchi-delivery" hidden></small>
         <label>
           <span>平台限制使用时暂停自动接续</span>
           <input id="stopOnRejection" type="checkbox" role="switch" checked>
@@ -200,13 +217,14 @@
         </div>
         <details>
           <summary>停止保护什么时候触发？</summary>
-          <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停全部自动接续。普通会话、接续会话和自动审查都适用。</p>
+          <p>所选供应商明确提示疑似真实密钥、安全违规、因脱敏代理强制停止会话，或永久停用账号的 API 调用时，暂停网关会话的自动接续和审查。星驰检测到历史校验或账号限制时单独暂停。</p>
           <p>新会话再次因轮数、调用次数或输入上下文超限而中断时，仍会接续。其他 400 错误若在交接后不足 3 次回复时连续出现，将停止该接续链。</p>
         </details>
         <details>
           <summary>什么时候会自动接续？</summary>
           <p class="mac">Mac 接续前会确认原对话仍停在同一轮。原对话恢复、取消、出现权限或安全限制时跳过。</p>
-          <p>所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
+          <p>Magpie 记录所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
+          <p>星驰直连只在明确达到会话轮数上限时接续。普通限流、取消和网络重试会跳过。也可自行使用原生 <code>/compact</code> 或 <code>/new</code>。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
@@ -214,7 +232,7 @@
           <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
           <p>子代理中断后，插件等父代理空闲，再把补派任务送到主会话或它的接续会话。多名子代理同时中断时会合并通知。</p>
-          <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。新会话完整读取并继续工作后，插件会自动删除这份文件。</p>
+          <p>交接文件暂存在 Codex 数据目录下的 <code>pirten-handoff</code> 文件夹。确认新对话已读取并接手后，星驰交接文件默认保留 24 小时，网关交接文件自动删除。</p>
         </details>
       </section>
       <section id="review-panel" class="settings-panel idle-settings" role="tabpanel" aria-labelledby="review-tab" hidden>

@@ -1,10 +1,10 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.17.4",
+  "version": "1.18.0-xingchi.1",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · 在 Windows 和 macOS 上在上游 HTTP 400 中断后接续 Codex CLI 和桌面端任务，Mac 另支持 CodexHost 和 Belay。",
+  "description": "Pirten百轮守护 · 通过网关记录和 Codex 原生失败事件接续任务，支持星驰直连守护。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -21,6 +21,10 @@
   },
   "files": [
     "pirten.hooks.mjs",
+    "codex-watcher.mjs",
+    "native-failures.mjs",
+    "xingchi.mjs",
+    "bin/codex-handoff.mjs",
     "usage.mjs",
     "privacy.middleware.mjs",
     "handoff.mjs",
@@ -61,7 +65,7 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 实验上限 130 轮 / 140 次调用 / 400K 输入。上游返回 HTTP 400 且 Codex 同轮失败后自动接续。",
+      "zh": "Pirten GPT 实验上限 130 轮 / 140 次调用 / 400K 输入。支持 Codex 原生失败监听和星驰直连接续。",
       "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT (experimental) 130 replies / 140 calls / 400K input."
     },
     "hooks": "./pirten.hooks.mjs",
@@ -71,6 +75,11 @@
     ],
     "options": {
       "enabled": true,
+      "nativeFailures": true,
+      "xingchiEnabled": false,
+      "xingchiSince": 0,
+      "xingchiResumeAfter": 0,
+      "handoffRetentionHours": 24,
       "providers": [
         "pirten"
       ],
@@ -141,6 +150,7 @@
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
   "bin": {
-    "codex-guard": "./bin/codex-guard"
+    "codex-guard": "./bin/codex-guard",
+    "codex-handoff": "./bin/codex-handoff.mjs"
   }
 }

@@ -217,6 +217,38 @@ async function statusFiles(t) {
   }
 }
 
+test('direct Xingchi settings never add a Magpie route, and platform stops resume independently', async t => {
+  const {css} = await statusFiles(t)
+  const initial = {providers:[],resumeAfterStop:45}
+  const page = await settingsPage(initial, [{id:'xc'},{id:'XingchiAPI'},{id:'p2'}], await css({xingchi:'off'}))
+  assert.equal(page.button('xc'),undefined)
+  assert.ok(page.button('p2'))
+  const toggle = page.element('#xingchiEnabled')
+  assert.equal(toggle.checked,false)
+  assert.equal(page.element('#nativeFailures').checked,true)
+  const start = Date.now()
+  toggle.checked = true
+  page.element('#nativeFailures').checked = false
+  page.element('fieldset').handlers.change({target:toggle})
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(page.saved[0].xingchiEnabled,true)
+  assert.ok(page.saved[0].xingchiSince >= start)
+  assert.equal(page.saved[0].nativeFailures,false)
+  assert.deepEqual(page.saved[0].providers,[])
+  page.update(await css({xingchi:'listening'}))
+  assert.equal(page.element('#runtime-state').textContent,'正在监控')
+  page.update(await css({xingchi:'blocked'}))
+  assert.match(page.element('#xingchi-status').textContent,/已暂停/)
+  const resume = page.element('#resumeXingchi')
+  assert.equal(resume.hidden,false)
+  await resume.handlers.click()
+  assert.equal(page.saved.at(-1).resumeAfterStop,45)
+  assert.equal(page.saved.at(-1).xingchiSince,page.saved.at(-1).xingchiResumeAfter)
+  page.update(await css({xingchi:'missing'}))
+  assert.match(page.element('#xingchi-status').textContent,/直连配置/)
+  assert.equal(resume.hidden,true)
+})
+
 test('fresh installs monitor pirten, and mode changes survive reload and failed saves', async () => {
   const {magpie} = JSON.parse(await read('package.json'))
   assert.deepEqual(magpie.options.providers, ['pirten'])

@@ -5,7 +5,7 @@ import { agentKinds, isLocalCodexUsage } from './handoff.mjs'
 
 // Rate limits, timeouts and client cancellations say nothing about the request.
 const transient = new Set([408, 409, 425, 429, 499])
-const file = home => path.join(home, 'pirten-handoff', 'stopped.json')
+const file = (home, direct) => path.join(home, 'pirten-handoff', direct ? 'xingchi-stopped.json' : 'stopped.json')
 const policyCodes = new Set([
   'content_policy_violation', 'content_filter', 'safety_violation', 'safety_policy_violation',
   'security_violation', 'security_policy_violation', 'cybersecurity_violation', 'malicious_activity_detected',
@@ -42,12 +42,13 @@ export function supplierStop(row, providers, resumedAt = 0, mac) {
   if (reason) return {session: row.session, category: reason}
 }
 
-export async function recordStop(home, rejection, now = Date.now()) {
-  await mkdir(path.dirname(file(home)), {recursive: true, mode: 0o700})
-  const tmp = file(home) + '.' + process.pid + '.' + now + '.tmp'
+export async function recordStop(home, rejection, now = Date.now(), direct = false) {
+  const saved = file(home, direct)
+  await mkdir(path.dirname(saved), {recursive: true, mode: 0o700})
+  const tmp = saved + '.' + process.pid + '.' + now + '.tmp'
   try {
     await writeFile(tmp, JSON.stringify({...rejection, at: now}), {mode: 0o600})
-    await rename(tmp, file(home))
+    await rename(tmp, saved)
   } finally {
     await rm(tmp, {force: true})
   }
@@ -57,9 +58,9 @@ const reasons = new Set(['masking-placeholder', 'sensitive-content', 'safety-vio
   'invalid-reference', 'early-limit', 'rejected'])
 
 // Only a fixed reason and time may leave the local stop file.
-export async function readStop(home) {
+export async function readStop(home, direct = false) {
   try {
-    const record = JSON.parse(await readFile(file(home), 'utf8'))
+    const record = JSON.parse(await readFile(file(home, direct), 'utf8'))
     if (!Number.isSafeInteger(record?.at) || record.at <= 0) return null
     return {at: record.at, category: reasons.has(record.category) ? record.category : 'rejected'}
   } catch (error) {
@@ -70,6 +71,9 @@ export async function readStop(home) {
 }
 
 // The settings page resumes by saving a later timestamp.
-export async function isStopped(home, resumedAt) {
-  return (await readStop(home))?.at > (Number(resumedAt) || 0)
+export async function isStopped(home, resumedAt, direct = false) {
+  const stop = await readStop(home, direct)
+  // An absent file is normal. A corrupt direct stop must be explicitly reset.
+  if (stop === null) return direct
+  return (stop?.at ?? 0) > (Number(resumedAt) || 0)
 }

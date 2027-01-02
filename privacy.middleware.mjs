@@ -503,6 +503,7 @@ export function onProvider(body, ctx) {
   const ids = Array.isArray(options.providers) ? options.providers : [options.provider ?? 'pirten']
   const id = ctx.provider && ctx.provider.id
   if (!id || !ids.includes(id) || !body || typeof body !== 'object') return
+  if (/^(?:xc|xingchi|xingchiapi)$/i.test(id) || /^https?:\/\/(?:api\.)?xingchiapi\.com(?:[:/]|$)/i.test(ctx.provider.origin || '')) return
   const input = Array.isArray(body.input) ? body.input : []
   const child = (maskSubagents || handoff) && childRequest(body, ctx)
   const changed = { results: 0, calls: 0, replies: 0, delegated: 0 }

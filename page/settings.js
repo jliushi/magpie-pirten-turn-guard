@@ -12,6 +12,10 @@ const continueGoal = document.querySelector('#continueGoal')
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
+const nativeFailures = document.querySelector('#nativeFailures')
+const xingchiEnabled = document.querySelector('#xingchiEnabled')
+const xingchiStatus = document.querySelector('#xingchi-status')
+const resumeXingchi = document.querySelector('#resumeXingchi')
 const protectTools = document.querySelector('#protect-tools')
 const rewriteToolCalls = document.querySelector('#rewrite-tool-calls')
 const rewriteReplies = document.querySelector('#rewrite-replies')
@@ -215,12 +219,32 @@ function renderManual(current, paused) {
       '只显示过去 24 小时仍停在失败轮次的普通对话。接续会使用供应商额度。'
 }
 
+const directStates = {
+  listening: '正在监听星驰直连会话',
+  waiting: '等待 Codex 创建本地会话',
+  missing: '未找到星驰直连配置，请检查 Codex 的供应商地址。',
+  blocked: '星驰守护已暂停。请先处理历史校验或账号限制，再恢复。',
+  unavailable: '暂时无法读取 Codex 的配置或会话索引，正在重试。'
+}
+
+const directDelivery = {
+  auto: '星驰由官方 Codex 打开接续对话。打开失败时保留排队消息。',
+  background: '星驰只排队。手动打开接续对话后，Codex 才开始执行。',
+  window: '星驰优先在原窗口打开已准备的会话。终端草稿保留在原处。'
+}
+
 function renderStatus() {
   const active = options.enabled !== false
   const ids = selected()
   const age = Date.now() - runtime?.at
   const current = age >= -5000 && age < 65000
-  const paused = active && options.stopOnRejection !== false &&
+  const direct = active && options.xingchiEnabled === true
+  const directState = direct && current && runtime?.xingchi
+  xingchiStatus.hidden = !direct
+  xingchiStatus.textContent = direct ? directStates[directState] || '等待星驰守护启动' : ''
+  resumeXingchi.hidden = directState !== 'blocked'
+  resumeXingchi.disabled = resumeXingchi.hidden || fields.disabled
+  const paused = active && (!direct || ids.size > 0) && options.stopOnRejection !== false &&
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
   renderManual(current, paused)
@@ -235,6 +259,7 @@ function renderStatus() {
   if (!active) label = '已关闭'
   else if (paused) label = current ? '已暂停' : '上次记录为暂停'
   else if (options.targets?.length === 0 || options.triggers?.length === 0) label = '未选择接续范围'
+  else if (!ids.size && direct) label = directState === 'listening' ? '正在监控' : directState === 'blocked' ? '已暂停' : '待命'
   else if (!ids.size) label = '未选择供应商'
   else if (providerIds && ![...ids].some(id => providerIds.has(id))) label = '供应商不可用'
   else if (runtime === undefined) label = ''
@@ -305,13 +330,19 @@ for (const [index, tab] of tabs.entries()) {
   })
 }
 
+const directAlias = id => /^(?:xc|xingchi|xingchiapi)$/i.test(id)
 function selected() {
-  return new Set(Array.isArray(options.providers) ? options.providers : [options.provider].filter(Boolean))
+  const ids = Array.isArray(options.providers) ? options.providers : [options.provider].filter(Boolean)
+  return new Set(ids.filter(id => !directAlias(id)))
 }
 
 function render() {
   editor?.render(options)
   enabled.checked = options.enabled !== false
+  nativeFailures.checked = options.nativeFailures !== false
+  nativeFailures.disabled = !enabled.checked
+  xingchiEnabled.checked = options.xingchiEnabled === true
+  xingchiEnabled.disabled = !enabled.checked
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
   continueSubagents.checked = options.continueSubagents === true
@@ -352,7 +383,12 @@ function render() {
   if (deliveryMode) {
     deliveryMode.value = Object.hasOwn(modeHelp, options.deliveryMode) ? options.deliveryMode : 'auto'
     deliveryMode.disabled = !enabled.checked
-    document.querySelector('#delivery-help').textContent = modeHelp[deliveryMode.value]
+    const gatewayHelp = document.querySelector('#delivery-help')
+    gatewayHelp.textContent = modeHelp[deliveryMode.value]
+    gatewayHelp.hidden = xingchiEnabled.checked && !selected().size
+    const directHelp = document.querySelector('#xingchi-delivery')
+    directHelp.hidden = !xingchiEnabled.checked
+    directHelp.textContent = directDelivery[deliveryMode.value]
   }
   const ids = selected()
   for (const button of [...providers.querySelectorAll('button'), ...availableProviders.querySelectorAll('button')]) {
@@ -371,6 +407,7 @@ function render() {
 function showProviders(list) {
   const choices = new Map()
   for (const item of list || []) {
+    if (directAlias(item?.id)) continue
     if (typeof item?.id !== 'string' || !/^[a-z0-9][\w.-]*$/i.test(item.id)) continue
     const name = typeof item.name === 'string' ? item.name.trim() : ''
     choices.set(item.id, name && name.toLowerCase() !== item.id.toLowerCase() ? `${name}（${item.id}）` : item.id)
@@ -477,6 +514,11 @@ fields.addEventListener('change', event => {
       belayIdleMinutes: belay.checked && deleteBelayOriginal.checked ? Number(belayIdleMinutes.value) : 0} : {}),
     delaySeconds: Number(delay.value), stopOnRejection: stopOnRejection.checked }
   if (!onMac) delete next.tabMode
+  if (options.nativeFailures !== undefined || !nativeFailures.checked) next.nativeFailures = nativeFailures.checked
+  if (options.xingchiEnabled !== undefined || xingchiEnabled.checked) next.xingchiEnabled = xingchiEnabled.checked
+  if (enabled.checked && xingchiEnabled.checked && (!options.xingchiEnabled || options.enabled === false)) {
+    next.xingchiSince = Date.now()
+  }
   if (rewriteToolCalls) next.rewriteToolCalls = rewriteToolCalls.checked
   if (deliveryMode && (options.deliveryMode || deliveryMode.value !== 'auto')) next.deliveryMode = deliveryMode.value
   if (rewriteReplies) next.rewriteReplies = rewriteReplies.checked
@@ -492,6 +534,10 @@ fields.addEventListener('change', event => {
 })
 retryProviders.addEventListener('click', loadProviders)
 resumeStopped.addEventListener('click', () => save({ ...options, resumeAfterStop: Date.now() }))
+resumeXingchi.addEventListener('click', () => {
+  const at = Date.now()
+  return save({...options, xingchiSince: at, xingchiResumeAfter: at})
+})
 if (onMac) {
   manualSource.addEventListener('change', renderStatus)
   manualResume.addEventListener('click', async () => {

@@ -7,6 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
 import * as zlib from 'node:zlib'
 import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
+import { nativeStatus, xingchiAlias, xingchiFailure } from './xingchi.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // Mac 客户端和终端还要核对新会话或交接提醒。仅有轮数、预警、重试提示均不足以切换。
@@ -19,7 +20,7 @@ const contextLimit = /(?:输入)?上下文(?:已接近|已达到或接近|已达
 const contextLimitError = new RegExp(contextLimit.source + /[，,。.]\s*/.source + handoffAdvice.source, 'i')
 const compactRefusal = /本站不支持上下文压缩[，,]\s*请直接新开一个会话继续/
 export const matchesMacLimit = text => callLimitError.test(text) || contextLimitError.test(text)
-export const handoffTag = /^【Pirten 自动接续 ([0-9a-f-]+)】/
+export const handoffTag = /^【(?:Pirten|星驰) 自动接续 ([0-9a-f-]+)】/
 // Also recognize this optional opening question in older handoff chains.
 export const branchPrompt = '查询当前git分支'
 // The message asking a root agent to replace a rejected subagent.
@@ -38,17 +39,18 @@ export function isLocalCodexUsage(row, target, desktop = false) {
     (!row.native_session || row.native_session === row.session)
 }
 
-export function isCli(meta, id) {
+export function isCli(meta, id, provider = 'magpie') {
   return meta?.id === id && meta.source === 'cli' && ['codex-tui', 'codex_cli_rs'].includes(meta.originator) &&
-    meta.model_provider === 'magpie' && (!meta.thread_source || meta.thread_source === 'user')
+    meta.model_provider === provider && (!meta.thread_source || meta.thread_source === 'user')
 }
 
 // The window a thread belongs to. 'successor' marks a thread this plugin
 // prepared; its recorded surface says which window opens it.
-export function sessionSurface(meta, id, mac = false) {
-  if (meta?.id !== id || (meta.model_provider !== 'magpie' && !(mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
+export function sessionSurface(meta, id, mac = false, directProvider) {
+  const provider = directProvider || 'magpie'
+  if (meta?.id !== id || (meta.model_provider !== provider && !(!directProvider && mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
       (meta.thread_source && meta.thread_source !== 'user')) return
-  if (isCli(meta, id)) return 'cli'
+  if (isCli(meta, id, provider)) return 'cli'
   if (meta.source === 'exec' && meta.originator === 'codex_exec') return 'exec'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
@@ -59,8 +61,8 @@ export function sessionSurface(meta, id, mac = false) {
 export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
 export const surfaceFile = (home, thread) => path.join(home, 'pirten-handoff', 'successors', thread + '.json')
 
-export async function threadSurface(home, meta, id, mac = false) {
-  const surface = sessionSurface(meta, id, mac)
+export async function threadSurface(home, meta, id, mac = false, directProvider) {
+  const surface = sessionSurface(meta, id, mac, directProvider)
   if (surface !== 'successor') return surface
   // A fork keeps the originator of the thread it came from, so it opens in the
   // window recorded for that thread.
@@ -68,6 +70,7 @@ export async function threadSurface(home, meta, id, mac = false) {
   for (let hop = 0; hop < 8; hop++) {
     try {
       const saved = JSON.parse(await readFile(surfaceFile(home, thread), 'utf8'))
+      if (directProvider && (saved.directProvider !== directProvider || !sessionId.test(saved.source) || saved.source === thread)) return
       if (mac && (!sessionId.test(saved.source) || saved.source === thread)) return
       if (['cli', 'shared', 'desktop', 'exec'].includes(saved.surface)) return saved.surface
       return
@@ -96,7 +99,7 @@ function matchesSession(meta, id, target) {
 
 export function selectedProviders(options) {
   const ids = Array.isArray(options?.providers) ? options.providers : [options?.provider ?? 'pirten']
-  return new Set(ids.filter(id => typeof id === 'string' && /^[a-z0-9][\w.-]*$/i.test(id)))
+  return new Set(ids.filter(id => typeof id === 'string' && /^[a-z0-9][\w.-]*$/i.test(id) && !xingchiAlias(id)))
 }
 
 export function isModelRoute(model) {
@@ -104,6 +107,7 @@ export function isModelRoute(model) {
 }
 
 export function handoffError(message, kind) {
+  if (kind === 'xingchi') return xingchiFailure(message) === 'turn'
   if (kind === 'other400') return !unsafeFailure(message)
   return typeof message === 'string' && (kind === 'compact' ? compactRefusal.test(message) :
     matchesMacLimit(message))
@@ -115,6 +119,15 @@ export function limitType(text) {
 }
 
 export const isLimitError = text => Boolean(limitType(text))
+
+// A native terminal error can replace a missing usage row only when it
+// identifies the HTTP status, a single supplier, and a known limit.
+export function nativeGatewayLimit(error, model, provider) {
+  if (!isModelRoute(model) || provider !== model.split('/')[0] || /^(?:group|auto)$/i.test(provider) ||
+      xingchiAlias(provider) || nativeStatus(error) !== 400) return
+  const text = typeof error === 'string' ? error : error?.message
+  if (!unsafeFailure(text)) return limitType(text)
+}
 
 // Match the supplier that served the request and keep the model Codex asked for.
 function upstreamCandidate(row, now, provider, includeGuard = false, unread = false) {
@@ -510,7 +523,7 @@ async function previousBrief(home, id, cwds, reader, recorded) {
 export async function cleanupReadBrief(home, reader, target, onReceipt) {
   const file = await findRollout(home, reader, target)
   if (!file) return 'waiting'
-  let meta, parent, turn, promptTurn, prompt
+  let meta, parent, turn, promptTurn, prompt, directLink
   const recorded = new Set()
   let first = true
   const lines = createInterface({ input: createReadStream(file), crlfDelay: Infinity })
@@ -522,7 +535,10 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     if (record.type === 'session_meta') {
       meta = p
       if (target === 'codexhost' && isCli(meta, reader)) target = 'cli'
-      if (target === 'desktop') {
+      if (target?.directProvider) {
+        if (meta.originator !== 'pirten_guard' || !await threadSurface(home, meta, reader, false, target.directProvider)) return 'unrelated'
+        directLink = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
+      } else if (target === 'desktop') {
         if (meta.originator !== 'pirten_guard' || await threadSurface(home,meta,reader,true) !== 'desktop') return 'unrelated'
       } else if (!matchesSession(meta, reader, target)) return 'unrelated'
     }
@@ -545,12 +561,20 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         fingerprint = digest(body)
         // A desktop archive ticket also binds the exact prompt (including custom
         // templates) to a reply after the complete read, in the receiving turn.
-        const confirmed = !target && meta.originator === 'pirten_guard' && turn && turn === promptTurn &&
-          p?.turn_id === turn && p.thread_id === reader && !brief.goalHandoff && !brief.pendingQuestions?.length &&
+        const sameTurn = turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader
+        if (directLink && (!sameTurn || directLink.source !== parent || directLink.promptDigest !== digest(prompt) ||
+            directLink.directProvider !== brief.directProvider)) return 'unrelated'
+        if (directLink) {
+          const previous = JSON.parse(await readFile(lock, 'utf8'))
+          if (previous?.reader === reader && previous.digest === fingerprint) return 'received'
+        }
+        const confirmed = (!target || directLink) && meta.originator === 'pirten_guard' && sameTurn &&
+          !brief.goalHandoff && !brief.pendingQuestions?.length &&
           existsSync(path.join(archiveDirectory(home), reader + '.json'))
         await writeFile(lock, JSON.stringify({reader, digest: fingerprint,
-          ...(confirmed && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()})}))
-        await unlink(saved)
+          ...(directLink && {directProvider: directLink.directProvider}),
+          ...((directLink || confirmed) && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()})}))
+        if (!directLink) await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
         throw error
@@ -564,7 +588,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
           ...(belay ? {belayDigest:fingerprint} : desktop ? {desktopDigest:fingerprint} : {}) })
       }
-      return 'removed'
+      return directLink ? 'received' : 'removed'
     }
     if (record.type !== 'response_item') continue
     if (!parent && p.type === 'message' && p.role === 'user') {
@@ -734,6 +758,8 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
 // Read public dialogue only. Tool output, reasoning and system prompts stay in the original log.
 export async function readHandoff(home, file, request) {
   if (request.preemptive) return
+  const direct = request.direct === true
+  if (direct && (!request.nativeError || !request.provider || request.provider === 'magpie')) return
   const version = await stat(file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const archive = !mac && request.archiveOriginal === true
@@ -771,6 +797,14 @@ export async function readHandoff(home, file, request) {
     if (!(meta && started && end?.payload.error && started === end.payload.turn_id &&
       (turn?.turn_id === started || inherited()) && turnStart <= request.ended &&
       at >= (request.startedAt ?? request.ended - 10 * seconds) && Math.abs(at - request.ended) <= 10 * seconds)) return false
+    // Bind a native signal to its exact terminal event even after a restart or rewind.
+    if (request.nativeError) {
+      const cause = end.payload.error
+      if (started !== request.turn || at !== request.ended || turn?.model !== request.model ||
+          digest(JSON.stringify(cause)) !== request.nativeError) return false
+      const trigger = direct ? xingchiFailure(cause) : nativeGatewayLimit(cause, turn.model, request.provider)
+      return !!trigger && trigger !== 'blocked' && trigger === request.trigger
+    }
     // Focus and /new recovery save the successor's model, which can be a later choice.
     return (inherited() && appliedAtEnd?.model || turn.model) === request.model ||
       (request.startedAt === undefined && applied?.model === request.model)
@@ -821,7 +855,7 @@ export async function readHandoff(home, file, request) {
       let record
       // Codex may still be writing the last line.
       try { record = JSON.parse(raw) } catch {
-        if (mac) return
+        if (mac || request.nativeError) return
         if (archive) pendingQuestions.add('unreadable')
         continue
       }
@@ -843,10 +877,11 @@ export async function readHandoff(home, file, request) {
         recordMeta = p
         if (!own) continue
         meta = p
+        if (direct && /^0\.\d+\./.test(p.cli_version) && Number(p.cli_version.split('.')[1]) < 150) return
         if (mac && matchesSession(meta, request.id, request.target)) {
           surface = request.target
         } else {
-          surface = await threadSurface(home, meta, request.id, mac)
+          surface = await threadSurface(home, meta, request.id, mac, direct ? request.provider : undefined)
           if (mac) {
             if (request.target !== 'codexhost') return
             const supported = (surface === 'desktop' && request.desktop) || (surface === 'cli' && request.cli)
@@ -963,6 +998,9 @@ export async function readHandoff(home, file, request) {
       if (record.type === 'token_usage_record' && p.turn_id === started &&
           (goal.triggered || goal.updated)) goalResponse = true
       if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+      // A process from the failed turn can exit after task_complete. Its
+      // late bookkeeping does not replace the native failure we verified.
+      if (request.nativeError && end && p.type === 'item_completed' && p.item?.type === 'CommandExecution') continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
       if ((mac || archive && surface === 'desktop') && p.type === 'message' && p.role === 'developer') {
@@ -995,6 +1033,11 @@ export async function readHandoff(home, file, request) {
         // this is one of our handoffs. A standalone branch question is real work.
         const prefixed = user.length === 1 && user[0].text === branchPrompt && !user[0].images
         if (match && !parent && (!user.length || prefixed)) {
+          if (direct) {
+            if (recordMeta?.originator !== 'pirten_guard' || !sessionId.test(recordMeta.id)) return
+            const link = JSON.parse(await readFile(surfaceFile(home,recordMeta.id),'utf8'))
+            if (link.source !== match[1] || link.directProvider !== request.provider || link.promptDigest !== digest(text)) return
+          }
           if (prefixed) {
             user.length = 0
             progress.length = 0
@@ -1065,6 +1108,10 @@ export async function readHandoff(home, file, request) {
         !Number.isFinite(Date.parse(end.timestamp)) ||
         Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
   } else if (!matchesFailure()) return
+  if (request.nativeError && (idleReview || (applied?.model && applied.model !== request.model) ||
+      (applied?.model_provider_id && applied.model_provider_id !== meta.model_provider))) return
+  if (direct && (!/^[\w.-]+$/.test(turn.model) || unsafeFailure(error) || !path.isAbsolute(turn.cwd || meta.cwd || '') ||
+      (turn.cwd && !samePath(turn.cwd, meta.cwd)))) return
   if (request.background && meta.originator !== 'pirten_guard') return
   if (unreadable) return {status: 'history-unreadable', version, advanced}
   if (request.background && (!parent || idleReview)) return
@@ -1080,13 +1127,13 @@ export async function readHandoff(home, file, request) {
   // Only count replies after the handoff. The optional branch check precedes
   // it, and an automatic review is not a user taking over this chain.
   const limit = request.limit || isLimitError(error)
-  const earlyLimit = Boolean(parent) && !user.length && replies < 3 && !limit
+  const earlyLimit = Boolean(parent) && !user.length && (direct ? !replies || !recorded.size : replies < 3 && !limit)
   // A sub-agent notice the failed work never finished with is part of it.
   user.push(...notices.map(({turn, ...notice}) => notice))
   user.sort((a, b) => a.line - b.line)
   const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, [cwd, reader?.cwd], reader?.id ?? meta.id, recorded)
-  if (parent && !prior) return
+  if (parent && (!prior || (direct && prior.directProvider !== request.provider))) return
   if (prior?.goalHandoff && goal.triggered && !goalResponse && !user.length) return
   if (prior) {
     user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '') &&
@@ -1114,6 +1161,7 @@ export async function readHandoff(home, file, request) {
   const attachments = textOnly ? [] : withinCaps(shown, settings.images)
   const brief = {
     source: meta.id, cwd, parent, stoppedAt: end.timestamp,
+    ...(direct && {directProvider: request.provider}),
     user: kept,
     omittedMessages: (prior?.omittedMessages || 0) + user.length - kept.length,
     progress: settings.progress ? progress.slice(-settings.progress) : [], files: [...files].slice(0, settings.files),
@@ -1124,6 +1172,7 @@ export async function readHandoff(home, file, request) {
   // into plan mode is never carried over.
   const mode = failedMode ?? (applied?.collaboration_mode?.mode === 'plan' ? undefined : applied?.collaboration_mode)
   turn = {...latestChoice(), ...(inherited() && {turn_id: started}), ...(attachments.length && {attachments})}
+  if (direct) turn.directProvider = request.provider
   // The service tier and active profile are recorded separately from turn_context.
   if (applied) {
     turn.applied = {...applied, model: turn.model, collaboration_mode: mode,
@@ -1137,7 +1186,7 @@ export async function readHandoff(home, file, request) {
       result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),
         runningCommands: [...runningCommands], commandTurns: Object.fromEntries(commandOwners),
         desktop: {sourceFile: file, originator: meta.originator, modelProvider: meta.model_provider,
-          model: turn.model, kind: 'other400'}}
+          model: turn.model, kind: direct ? 'xingchi' : 'other400'}}
     }
     return result
   }
@@ -1172,7 +1221,7 @@ export function promptFor(id, briefFile, goalHandoff = false, pendingQuestions) 
 
 export function configuredPrompt(id, briefFile, template = defaultPrompt, values = {}) {
   const reference = template.includes('{brief}') ? '' : '请用 UTF-8 读取「' + briefFile + '」。\n'
-  return '【Pirten 自动接续 ' + id + '】' + reference +
+  return (values.direct ? '【星驰 自动接续 ' : '【Pirten 自动接续 ') + id + '】' + reference +
     renderTemplate(template, {...values, source: id, brief: briefFile})
 }
 

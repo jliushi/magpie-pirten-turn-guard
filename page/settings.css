@@ -65,8 +65,12 @@ p { color: var(--muted); margin: 10px 0 22px }
 #runtime-state[data-state="live"] { color: var(--accent) }
 #runtime-state[data-state="paused"], #pause { color: light-dark(#a33b32, #ffaca5) }
 #pause { margin-bottom: 18px; padding: 10px 14px; border-radius: 8px; background: color-mix(in srgb, currentColor 7%, transparent); font-size: 14px }
-#resumeStopped { font: inherit; border-radius: 6px; border: 1px solid currentColor; color: inherit; background: transparent; padding: 4px 10px; cursor: pointer }
-#resumeStopped:disabled { opacity: .5; cursor: default }
+#resumeStopped, #resumeXingchi { font: inherit; border-radius: 6px; border: 1px solid currentColor; color: inherit; background: transparent; padding: 4px 10px; cursor: pointer }
+#resumeStopped:disabled, #resumeXingchi:disabled { opacity: .5; cursor: default }
+.native-setting { padding-bottom: 14px; border-block-start: 1px solid var(--line) }
+.native-setting label { padding-bottom: 4px }
+.native-setting small { display: block }
+#xingchi-status { margin: 8px 0 4px; font-size: 13px; color: inherit }
 fieldset { background: light-dark(#fff, #1c2224); margin: 0; padding: 0 18px; border: 1px solid var(--line); border-radius: 12px; min-width: 0 }
 .provider-settings { padding: 17px 0; border-bottom: 1px solid var(--line) }
 .settings-tabs { display: flex; gap: 3px; margin-bottom: 16px; padding: 4px; background: color-mix(in srgb, var(--muted) 10%, transparent); border-radius: 11px }
