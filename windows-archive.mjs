@@ -14,7 +14,7 @@ const hash = /^[a-f0-9]{64}$/
 function valid(t, reader) {
   return t?.surface === 'desktop' && threadId.test(t.source) && threadId.test(reader) && t.reader === reader &&
     t.source !== reader && typeof t.sourceTurn === 'string' && t.sourceTurn && t.key === digest(t.sourceTurn).slice(0, 24) &&
-    (t.desktop?.kind === 'xingchi' ? t.provider !== 'magpie' && t.desktop.modelProvider === t.provider : t.desktop?.modelProvider === 'magpie') &&
+    (t.desktop?.kind === 'xingchi' ? t.provider !== 'magpie' && t.desktop.modelProvider === t.provider : ['magpie', 'openai'].includes(t.desktop?.modelProvider)) &&
     hash.test(t.desktop.briefDigest) && hash.test(t.promptDigest) &&
     Number.isSafeInteger(t.at) && Number.isSafeInteger(t.sourceBytes) && t.sourceBytes > 0 &&
     Array.isArray(t.runningCommands) && t.runningCommands.every(id => /^\d+$/.test(id))

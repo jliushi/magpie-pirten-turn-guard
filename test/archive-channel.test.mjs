@@ -5,7 +5,7 @@ import { chmod, mkdtemp, realpath, rm, symlink, unlink, writeFile } from 'node:f
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { archiveChannel } from '../codexhost.mjs'
+import { archiveChannel, followChannel, followHandoff, followId } from '../codexhost.mjs'
 
 const local = { skip: process.platform === 'win32' }
 const source = '01a2bfbd-8b80-7000-8000-000000000001'
@@ -20,6 +20,10 @@ async function fixture(t) {
     for await (const part of req) body += part
     const {method,params} = JSON.parse(body)
     calls.push([req.url,req.method,method,params,req.headers.authorization === 'Bearer '+secret])
+    if (method === 'codexhost/extensions/settings/get') {
+      res.end(JSON.stringify({result:{values:{},settingsRevision:12}}))
+      return
+    }
     if (method === 'codexhost/thread/goal') {
       const goal = params.action === 'get' ? null : {threadId:params.threadId,objective:params.objective,
         status:'active',tokensUsed:49,tokenBudget:50,timeUsedSeconds:10}
@@ -81,4 +85,18 @@ test('ambiguous, wrong-home, shared and symlinked service descriptors are ignore
   await symlink(target,file)
   await assert.rejects(archiveChannel(dir,dir))
   assert.deepEqual(calls,[])
+})
+
+test('跳转通知仅调用指定本地扩展，使用配置修订号并在本机完成认证',local,async t=>{
+  const {dir,calls}=await fixture(t)
+  const reader=source.slice(0,-1)+'2'
+  const client=await followChannel(dir,dir)
+  await followHandoff(dir,source,reader,()=>true,async()=>client)
+  const at=calls[1][3].values.moves[0].at
+  assert.ok(Number.isSafeInteger(at))
+  assert.deepEqual(calls,[
+    ['/v1/rpc','POST','codexhost/extensions/settings/get',{id:followId},true],
+    ['/v1/rpc','POST','codexhost/extensions/settings/set',
+      {id:followId,expectedSettingsRevision:12,values:{moves:[{source,reader,at}]}},true]
+  ])
 })

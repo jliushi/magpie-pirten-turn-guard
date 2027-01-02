@@ -7,8 +7,8 @@ import { mkdir, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'n
 import { createInterface } from 'node:readline'
 import path from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, limitType, threadLines, threadSurface,
-  unsafeFailure, userText } from './handoff.mjs'
+import { childNotice, findRollout, handoffTag, isLocalCodexUsage, isModelRoute, isResponsesEndpoint, limitType,
+  sharedCallLimit, supportedModelProvider, threadLines, threadSurface, unsafeFailure, userText } from './handoff.mjs'
 import { appServer, handoffStarted, openDesktopThread } from './successor.mjs'
 import { indexedThreads, parentOf, recentChildren } from './threads.mjs'
 import { continuation, defaultChildPrompt, inScope, renderTemplate } from './config.mjs'
@@ -32,7 +32,7 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   if (mac && unsafeFailure([row?.err,row?.err_type,row?.err_code].join(' '))) return
   if (!provider || row?.kind !== 'collab_spawn' || row.err_type === 'agent_canceled' ||
       !isLocalCodexUsage(row,mac?.target ?? {includeGuard},mac?.desktop && includeGuard) || row.provider !== provider || row.status !== 400 ||
-      row.upstream_status !== 400 || !['/v1/responses', ...(mac ? ['/backend-api/codex/responses'] : [])].includes((row.ep || '').split(' → ')[0])) return
+      row.upstream_status !== 400 || !isResponsesEndpoint(row.ep)) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model) && !(mac?.desktop && typeof model==='string' && /^[\w.-]+$/.test(model))) return
   const startedAt = Date.parse(row.t)
@@ -41,6 +41,7 @@ export function childCandidate(row, now, provider, maxAge = 60_000, includeGuard
   // The usage row only names the root conversation, not the subagent thread.
   const trigger = limitType(row.err)
   return {id: row.session, provider, model, startedAt, ended, child: true, ...(trigger && {trigger}),
+    ...(sharedCallLimit(row.err) && {sharedLimit: true}),
     ...(mac ? {target:mac.target,desktopOnly:!isModelRoute(model) || row.agent==='pirten_guard'} : {})}
 }
 
@@ -92,7 +93,9 @@ async function scan(home, file) {
       if (item.type === 'task_complete') {
         seen.running = undefined
         seen.aborted = false
-        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(item.error?.message), unsafe: unsafeFailure(item.error?.message)}
+        const message = item.error?.message
+        seen.end = {at, error: Boolean(item.error), turn: item.turn_id, trigger: limitType(message),
+          sharedLimit: sharedCallLimit(message), unsafe: unsafeFailure(message)}
       }
       const done = item.type === 'item_completed' && item.item
       if (done?.type === 'CollabAgentToolCall' && done.tool === 'spawn_agent') {
@@ -130,23 +133,24 @@ async function scan(home, file) {
 
 async function open(home, id) {
   if (!threadId.test(id)) return
-  const file = await findRollout(home, id)
+  const file = await findRollout(home,id,'desktop')
   if (file) return scan(home, file)
 }
 
 // Codex keeps this file locked while a process has the thread loaded. A killed
 // process leaves it behind unlocked; a normal exit removes it.
-async function writerLock(home, thread) {
+async function writerLock(home, thread, mac) {
   try {
     await readFile(path.join(home, 'thread-writer-locks', thread + '.lock'))
-    return 'left'
+    // macOS 的协作锁不阻止读取文件，不能仅凭可读就判定进程已退出。
+    return mac ? 'held' : 'left'
   } catch (error) {
     return error.code === 'ENOENT' ? 'none' : 'held'
   }
 }
 
 // The record of a killed turn stays open for good.
-const turning = async (home, seen, owner) => Boolean(seen?.running) && await writerLock(home, owner) !== 'left'
+const turning = async (home, seen, owner, mac) => Boolean(seen?.running) && await writerLock(home, owner, mac) !== 'left'
 
 // Every subagent under this root whose last turn failed with the rejected request.
 export async function failedChildren(home, request, index = indexedThreads) {
@@ -170,7 +174,7 @@ export async function failedChildren(home, request, index = indexedThreads) {
     const seen = await open(home, thread)
     if (!seen) continue
     if (depth && (seen.meta?.thread_source !== 'subagent' || seen.meta.id !== thread ||
-        (seen.meta.model_provider !== 'magpie' && !(request.target && seen.meta.model_provider === 'openai')) ||
+        (!supportedModelProvider(seen.meta) && !(request.target && seen.meta.model_provider === 'openai')) ||
         ((hinted || seen.meta.session_id) && seen.meta.session_id !== request.id))) continue
     if (request.hint && seen.end?.turn !== request.hint.turn) continue
     if (!request.hint) for (const child of seen.spawns) queue.push({thread: child, depth: depth + 1})
@@ -190,6 +194,7 @@ export async function failedChildren(home, request, index = indexedThreads) {
     const spawn = seen.meta.source?.subagent?.thread_spawn
     if (hinted && !threadId.test(spawn?.parent_thread_id)) continue
     found.push({child: thread, root: request.id, parent: spawn?.parent_thread_id || request.id, depth: spawn?.depth || depth, trigger,
+      ...(seen.end.sharedLimit && {sharedLimit: true}),
       nickname: spawn?.agent_nickname || spawn?.agent_path || thread.slice(0, 8), role: spawn?.agent_role,
       spawnedAt: Date.parse(seen.meta.timestamp) || 0, stoppedAt: seen.end.at, replies: seen.replies,
       cwd: seen.turn?.cwd || seen.meta.cwd, model: seen.turn?.model,
@@ -237,7 +242,8 @@ export async function recoverSubagents(home, providers, resumedAt = 0, now = Dat
         (status === 'pending' && now - ended > 7 * 86400_000)) continue
     const key = [root, provider, model, ended].join(':')
     const hint = threadId.test(record.hint?.turn) ? {thread: child, turn: record.hint.turn} : undefined
-    requests.set(key, {id: root, model, provider, startedAt, ended, trigger: record.trigger, compact: record.compact, hint,
+    requests.set(key, {id: root, model, provider, startedAt, ended, trigger: record.trigger, sharedLimit: record.sharedLimit,
+      compact: record.compact, hint,
       child: true, retry: 1, late: now - ended > 300_000})
   }
   return [...requests.values()]
@@ -325,7 +331,8 @@ async function take(home, child, request) {
   const record = {child: child.child, root: child.root, parent: child.parent, nickname: child.nickname,
     provider: request.provider, model: request.model, startedAt: request.startedAt, ended: request.ended,
     stoppedAt: child.stoppedAt, spawnedAt: child.spawnedAt, replies: child.replies, owner: process.pid,
-    trigger: child.trigger, compact: request.compact, hint: request.hint, status: 'pending'}
+    trigger: child.trigger, sharedLimit: request.sharedLimit || child.sharedLimit, compact: request.compact,
+    hint: request.hint, status: 'pending'}
   const file = recordFile(home, child.child)
   try {
     await writeFile(file, JSON.stringify(record), {flag: 'wx', mode: 0o600})
@@ -353,6 +360,7 @@ async function take(home, child, request) {
       if (prior.status === 'pending') {
         record.attempts = attempts
         record.attempt = prior.attempt
+        record.sharedLimit ||= prior.sharedLimit
       } else Object.assign(record, prior, {owner: process.pid})
     }
   }
@@ -425,8 +433,15 @@ export function childPrompt(list, template = defaultChildPrompt) {
     source: list[0]?.root, provider: list[0]?.provider, model: [...new Set(list.map(item => item.model))].join('、')})
 }
 
-const prompt = (home, list, template) => [{type: 'text', text_elements: [],
-  text: childPrompt(list.map(record => ({...record, file: briefFile(home, record.child)})), template)}]
+function prompt(home, list, thread, template = defaultChildPrompt) {
+  if (template === defaultChildPrompt && list.some(record => record.sharedLimit && record.root === thread)) {
+    template = '{provider} 已确认本会话达到累计调用上限。子任务交接文件为{children}。' +
+      '请用 UTF-8 读取交接文件，核对任务和进度。仅在独立的新 Codex 会话中接续未完成的编程任务。' +
+      '同一主会话下新派的子代理仍会共享调用次数。遵守原授权，保留已有修改，已完成或已另派的任务请跳过。'
+  }
+  const children = list.map(record => ({...record, file: briefFile(home, record.child)}))
+  return [{type: 'text', text_elements: [], text: childPrompt(children, template)}]
+}
 // A notice names each of its subagents by their brief file.
 const names = (text, record) => childNotice.test(text || '') && text.includes(record.child)
 const about = (entry, record) => names(entry.input?.[0]?.text, record)
@@ -566,9 +581,9 @@ async function post(home, request, claims, options, sent, limited) {
       return 'subagent-interrupted'
     }
     // Let the turns that might still replace these subagents finish first.
-    let busy = target.wait || await turning(home, target.seen, target.thread)
+    let busy = target.wait || await turning(home, target.seen, target.thread, options.mac)
     for (const record of busy ? [] : list) {
-      if (record.parent !== root && await turning(home, await open(home, record.parent), root)) busy = true
+      if (record.parent !== root && await turning(home, await open(home, record.parent), root, options.mac)) busy = true
     }
     if (!busy) break
     if (now() >= deadline) {
@@ -610,19 +625,22 @@ async function post(home, request, claims, options, sent, limited) {
   }
   if (!surface) return close(home, list, 'unsupported-surface')
   if (surface === 'belay' || surface === 'codexhost') {
-    if (signal?.aborted || !await allowed()) return close(home, list, 'cancelled')
-    const current = async () => !signal?.aborted && await allowed() && !changed(await open(home, target.thread))
-    // Native clients cannot look up a delivery by message ID. Record intent before sending.
     const attempt = {thread: target.thread, clientId: 'pirten-child-' + list[0].child, notified: now()}
+    if (!await allowed() || signal?.aborted) return close(home, list, 'cancelled')
+    // Native clients cannot look up a delivery by message ID. Record intent before sending.
     await close(home, list, 'sending', attempt)
+    const current = async () => {
+      const latest = await open(home, target.thread)
+      return !signal?.aborted && await allowed() && !changed(latest)
+    }
     let delivered = false
     try {
-      const text = prompt(home, list, request.preferences?.childPrompt)[0].text
+      const text = prompt(home, list, target.thread, request.preferences?.childPrompt)[0].text
       delivered = surface === 'belay'
         ? await notifyBelayParent(target.thread, turn, text, current, options.belayConnect)
         : await notifyHostParent(home, target.thread, turn, text, current, options.connect, options.run)
     } catch { /* Delivery unknown. Keep the claim so a retry cannot send it twice. */ }
-    await close(home, list, delivered ? 'delivered' : 'unconfirmed')
+    await close(home, list, delivered ? 'delivered' : 'unconfirmed', attempt)
     return delivered ? 'subagent-resumed' : 'subagent-unconfirmed'
   }
   const queued = async (some, extra) => {
@@ -654,18 +672,19 @@ async function post(home, request, claims, options, sent, limited) {
         const threadId = target.thread
         const pending = await app.call('thread/queue/list', {threadId, limit: 1})
         if (pending.data?.length !== 0 || pending.nextCursor || (await app.call('thread/goal/get', {threadId})).goal !== null ||
-            changed(await open(home, threadId))) return 'parent-changed'
-        if (signal?.aborted || !await allowed()) return 'cancelled'
+            changed(await open(home, threadId))) {
+          return close(home, left, 'parent-changed')
+        }
       }
       const attempt = {thread: target.thread, clientId: 'pirten-child-' + left[0].child, notified: now()}
       if (signal?.aborted || !await allowed()) return close(home, left, 'cancelled')
       for (const record of left) await update(home, record, {attempt})
       for (const record of left) record.attempt = attempt
       await app.call('thread/queue/add', {threadId: target.thread, clientUserMessageId: attempt.clientId,
-        input: prompt(home, left, request.preferences?.childPrompt)})
+        input: prompt(home, left, target.thread, request.preferences?.childPrompt)})
       await queued(left, {...attempt, codex})
     }, start)
-    if (skipped) return close(home, list.filter(record => !sent.has(record.child)), skipped)
+    if (skipped) return skipped
   } catch (error) {
     // Give this job's claims up so the retry can take these failures again.
     await release(home, own(list.filter(record => !sent.has(record.child))))
@@ -683,9 +702,9 @@ const sentAs = (home, record) => [home, record.clientId, record.notified].join('
 // idle app-server. Start only the exact notice on the existing owner.
 async function wakeParent(home, thread, seen, list, options, commands) {
   const turn = seen.turn
-  if (options.mac || seen.meta?.id !== thread || seen.running || seen.aborted || !seen.end || seen.end.error ||
+  if (seen.meta?.id !== thread || seen.running || seen.aborted || !seen.end || seen.end.error ||
       !turn?.turn_id || seen.end.turn !== turn.turn_id || !turn.cwd || !isModelRoute(turn.model) ||
-      !await threadSurface(home, seen.meta, thread)) return
+      !await threadSurface(home, seen.meta, thread, !!options.mac)) return
   async function pendingNotice(app) {
     const entries = await queue(app, thread)
     if (entries.length !== 1 || entries[0].clientUserMessageId !== list[0].clientId ||
@@ -695,12 +714,14 @@ async function wakeParent(home, thread, seen, list, options, commands) {
     if (latest?.id === turn.turn_id && latest.status === 'completed' && !latest.error &&
         !options.signal?.aborted && await options.allowed()) return entries[0]
   }
-  if (await writerLock(home, thread) === 'held') {
+  if (await writerLock(home, thread, options.mac) === 'held') {
+    // Mac 由持锁客户端消费队列。只在 Windows 上尝试共享控制通道。
+    if (options.mac) return
     const proxy = (command, env) => options.start(command, env, 10_000, true)
     return server(commands, home, async app => {
       const {thread: owner} = await app.call('thread/read', {threadId: thread})
       if (owner?.id !== thread || owner.status?.type !== 'idle' || owner.canAcceptDirectInput !== true ||
-          owner.modelProvider !== 'magpie' || owner.model !== turn.model || owner.parentThreadId) return false
+          owner.modelProvider !== seen.meta.model_provider || owner.model !== turn.model || owner.parentThreadId) return false
       const entry = await pendingNotice(app)
       if (!entry?.id) return false
       await app.call('thread/queue/start', {threadId: thread, queuedSubmissionId: entry.id})
@@ -711,8 +732,9 @@ async function wakeParent(home, thread, seen, list, options, commands) {
   if (!options.wake || seen.meta.originator !== 'pirten_guard' || turn.approval_policy !== 'never') return
   const last = seen.users.at(-1)?.text
   if (!handoffTag.test(last) && !childNotice.test(last) && !/^【Pirten (?:接续恢复|原会话补充)】/.test(last)) return
-  const beforeResume = async app => Boolean(await pendingNotice(app)) && await writerLock(home, thread) !== 'held'
-  return options.wake(home, {thread, cwd: turn.cwd, turn: {...turn, applied: seen.applied}, beforeResume})
+  const beforeResume = async app => Boolean(await pendingNotice(app)) && await writerLock(home, thread, options.mac) !== 'held'
+  return options.wake(home, {thread, cwd: turn.cwd, modelProvider: seen.meta.model_provider,
+    turn: {...turn, applied: seen.applied}, beforeResume})
 }
 
 // See one thread's queued message through to the conversation.
@@ -745,7 +767,7 @@ async function follow(home, thread, list, options, justSent) {
     if (await wakeParent(home, thread, seen, waiting, options, commands).catch(() => false)) {
       await poll(10)
     } else if (options.deliveryMode !== 'background' && surface === 'desktop' &&
-        (justSent || await writerLock(home, thread) !== 'held')) {
+        (justSent || await writerLock(home, thread, options.mac) !== 'held')) {
       // The desktop app runs the queue once it shows the thread. A later check
       // leaves alone a thread that is already loaded: it runs when idle.
       const link = sentAs(home, waiting[0])
@@ -769,7 +791,7 @@ async function follow(home, thread, list, options, justSent) {
     return 'cancelled'
   }
   if (seen.aborted) return 'subagent-interrupted'
-  if (await writerLock(home, thread) === 'held') {
+  if (await writerLock(home, thread, options.mac) === 'held') {
     // Codex runs the queue after each turn. If one has finished since and the
     // message is gone from the queue too, the user removed it.
     const key = sentAs(home, waiting[0])

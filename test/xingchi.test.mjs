@@ -142,7 +142,7 @@ test('native signals bind to a known provider, client, user turn and time', () =
 
 // All queue operations use a temporary home. Only the simulated client below
 // can consume a queued user message. A model request from the guard would fail.
-function app({home,target}, route = () => config()) {
+function app({home,target}, route = () => config(), onQueued) {
   const calls = [], queue = []
   const open = async (_, env, work) => work({async call(method,params) {
     calls.push({method,params})
@@ -159,8 +159,15 @@ function app({home,target}, route = () => config()) {
         return appendFile(target,event('thread_settings_applied',{thread_id:reader,thread_settings:{model,
           model_provider_id:provider,approval_policy:params.approvalPolicy}}))
       case 'thread/queue/list': return {data:queue}
-      case 'thread/queue/add': queue.push({...params,id:'queued'}); return {}
-      case 'thread/queue/delete': queue.splice(0); return {}
+      case 'thread/queue/add':
+        queue.push({...params,id:'queued'})
+        await onQueued?.()
+        return {}
+      case 'thread/queue/delete': {
+        const at = queue.findIndex(item => item.id === params.queuedSubmissionId)
+        if (at >= 0) queue.splice(at,1)
+        return {}
+      }
       default: throw new Error('unexpected-rpc')
     }
   }})
@@ -372,7 +379,7 @@ async function pluginSettings(f) {
   return {file, save, read:() => readPluginOptions(file, f.home)}
 }
 
-for (const [name, entry] of [['off', {off:true}], ['disabled', {disabled:true}], ['removed', null]]) {
+for (const [name, entry] of [['off', {off:true}], ['disabled', {disabled:true}], ['removed', null], ['registry deleted']]) {
   test('Magpie plugin ' + name + ' aborts a delivery and retires the listener until the next host load', async t => {
     const f = await fixture(t)
     const settings = await pluginSettings(f)
@@ -391,7 +398,8 @@ for (const [name, entry] of [['off', {off:true}], ['disabled', {disabled:true}],
     await guard.poll()
     assert.equal(jobs.length,1)
     assert.ok(jobs[0].active())
-    await settings.save(entry)
+    if (entry === undefined) await rm(settings.file)
+    else await settings.save(entry)
     assert.equal(jobs[0].active(),false)
     await guard.poll()
     assert.ok(jobs[0].signal.aborted)
@@ -404,14 +412,47 @@ for (const [name, entry] of [['off', {off:true}], ['disabled', {disabled:true}],
   })
 }
 
+test('disabling the Magpie plugin during queue submission withdraws the handoff and preserves other messages', {timeout:5000}, async t => {
+  const f = await fixture(t)
+  const settings = await pluginSettings(f)
+  const queued = Promise.withResolvers()
+  const ack = Promise.withResolvers()
+  const server = app(f, undefined, () => {
+    queued.resolve()
+    return ack.promise
+  })
+  let signal
+  const guard = createNativeGuard(f.home, {options:settings.read, routes:()=>context.routes, now:()=>time+5000,
+    binaries, open:server.open, index:async()=>[f.row], deliver:(_,job)=>{
+      signal = job.signal
+      return server.go(job)
+    }})
+  t.after(async()=>{ack.resolve(); await guard.close()})
+  await guard.poll()
+  await queued.promise
+  const userMessage = {id:'user-draft',clientUserMessageId:'from-the-user',input:[{type:'text',text:'留下这条'}]}
+  server.queue.push(userMessage)
+  await settings.save({off:true})
+  const shutdown = guard.poll()
+  assert.equal(signal.aborted,true)
+  ack.resolve()
+  await shutdown
+  assert.deepEqual(server.queue,[userMessage])
+  assert.equal(server.calls.filter(c=>c.method==='thread/queue/delete').length,1)
+  assert.equal(existsSync(path.join(f.folder,'pending.json')),false)
+  assert.equal(await readFile(f.file,'utf8'),f.data)
+})
+
 test('Magpie settings changes withdraw only unconsumed Xingchi messages, even with no index', async t => {
   for (const entry of [{off:true},{disabled:true},null,{options:{enabled:false}},{options:{xingchiEnabled:false}}]) {
     const f = await fixture(t)
     const settings = await pluginSettings(f)
     const server = app(f)
     const states = []
+    let indexed = true
     const guard = createNativeGuard(f.home, {options:settings.read, routes:()=>context.routes, now:()=>time+5000,
-      binaries, open:server.open, status:value=>states.push(value), index:async()=>[], deliver:forbidden})
+      binaries, open:server.open, status:value=>states.push(value), index:async()=>indexed ? [] : undefined,
+      gateway:forbidden, deliver:forbidden})
     t.after(()=>guard.close())
     assert.equal(await server.go(),'needs-open')
     await guard.poll()
@@ -420,6 +461,7 @@ test('Magpie settings changes withdraw only unconsumed Xingchi messages, even wi
     await guard.poll()
     assert.equal(states.at(-1),'unavailable')
     assert.equal(server.queue.length,1)
+    indexed = false
     await settings.save(entry)
     await guard.poll()
     assert.equal(states.at(-1),'off')

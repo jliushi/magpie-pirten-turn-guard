@@ -9,6 +9,9 @@ const deleteBelayOriginal = document.querySelector('#deleteBelayOriginal')
 const archiveClosedBelay = document.querySelector('#archiveClosedBelay')
 const belayIdleMinutes = document.querySelector('#belayIdleMinutes')
 const continueGoal = document.querySelector('#continueGoal')
+// An older cached frame can load this script without the latest Mac controls.
+const macSwitches = ['orca', 'followCodexHost', 'groupHandoff', 'usageMonitor']
+  .map(key => [key, document.querySelector('#' + key)]).filter(([, input]) => input)
 const archiveOriginal = document.querySelector('#archiveOriginal')
 const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
@@ -41,9 +44,9 @@ const modeHelp = {
   window: '桌面端打开接续会话。终端有 Python 时尝试原标签页，稳定 20 秒的普通草稿会随接续发送。失败时转用后台或新标签页。'
 }
 if (onMac) {
-  modeHelp.auto = '终端使用 App Server，需要审批时用 Terminal.app 打开同一会话。开启分支提问时使用 Python 原窗口助手。'
-  modeHelp.background = '终端仅走 App Server，需要审批时排队等你打开。此模式跳过额外的分支提问。'
-  modeHelp.window = '终端有 Python 3 时优先原标签页，否则尝试新终端。分支提问需要 Python 3。'
+  modeHelp.auto = '桌面端优先打开接续会话，未送达时尝试后台。终端使用 App Server，需要审批时尝试打开 Terminal.app。开启分支提问时使用 Python 原窗口助手。'
+  modeHelp.background = '不切换窗口，暂停 CodexHost 自动跳转。桌面端和终端使用 App Server，需要审批时排队等你打开。终端跳过额外的分支提问。'
+  modeHelp.window = '桌面端优先打开接续会话。终端有 Python 3 时优先原标签页，否则尝试新终端。分支提问需要 Python 3。'
 }
 const status = document.querySelector('output')
 const tabs = [...document.querySelector('.settings-tabs').querySelectorAll('[role="tab"]')].filter(tab => !tab.hidden)
@@ -70,6 +73,7 @@ const reasons = {
 }
 
 const clients = {
+  orca: ['Orca', '在原工作区新建 Codex 聊天'],
   codexhost: ['CodexHost', '原项目接续'],
   belay: ['Belay', '原工作区接续'],
   cli: ['独立终端', '优先原标签页接续'],
@@ -89,14 +93,43 @@ const deliveryIssues = {
 
 // Outcomes kept per conversation, each with what the user can do about it.
 const outcomes = {
+  'handoff-started': () => '已发送接续消息，可在新会话查看进度。',
+  'group-preparing': () => '正在核对群成员交接，等待新会话读取摘要和补投消息。',
+  'group-confirming': () => '已提交群成员切换，正在核对成员绑定和消息回执。请勿重复派发。',
+  'group-resumed': () => '群成员已切换会话，已核实收到补投消息及模型响应。',
+  'group-check-needed': () => '无法确认群聊安全接续，已保留原对话。请在群成员中核对会话和最新消息，避免重复派发。',
+  'handoff-stopped': () => '原对话状态已变化或有待处理事项，本次交接已停止。',
+  'handoff-unconfirmed': () => '无法确认接续消息是否送达，请先检查原项目中的接续会话。',
+  'client-unavailable': () => '暂时无法连接原客户端，请检查客户端和本机服务。',
+  'archive-waiting-reader': () => '旧对话只剩临时目录占位进程，正在等最终接手会话完成。',
+  'archive-idle-countdown': () => '接手会话已完成，连续空闲 5 分钟后将复核并归档旧对话。',
+  'archive-waiting-commands': () => '已确认接手，正在等原对话的后台命令结束。',
+  'desktop-waiting-writer': () => '已确认接手，正在等 Codex 释放原对话的写入锁。',
+  'archive-skipped': () => '原对话或接手状态未通过复核，已保留原对话。',
+  'archive-unconfirmed': () => '已申请归档，尚未确认结果。请检查 Codex 的对话列表。',
+  'codexhost-archived': () => '已确认原对话在 CodexHost 归档。',
+  'orca-archived': () => '已归档 Orca 对应的 Codex 原记录，原聊天标签保留。',
+  'desktop-archived': () => '已确认原对话在 Codex 桌面端归档。',
+  'belay-delete-waiting': () => '接手已确认，正在等旧任务退出或接手会话满足空闲条件。',
+  'belay-delete-waiting-host': () => '正在等 Belay 确认后台任务已退出。',
+  'belay-delete-skipped': () => '未通过删除前的状态复核，本次没有删除 Belay 原对话。',
+  'belay-delete-unconfirmed': () => '已申请删除，尚未确认 Belay 返回的结果。',
+  'belay-source-gone': () => 'Belay 中已找不到原对话。',
+  'belay-deleted': () => '已确认删除 Belay 原对话。',
+  'belay-codex-archived': () => 'Belay 原对话已关闭，对应的 Codex 记录已确认归档。',
+  'belay-codex-skipped': () => 'Belay 已关闭，Codex 记录未通过归档前的状态复核。',
+  'belay-codex-unconfirmed': () => 'Belay 已关闭，尚未确认 Codex 记录已归档。',
+  'belay-codex-unavailable': () => 'Belay 已关闭，暂时无法通过 CodexHost 同步归档。',
+  'subagent-unconfirmed': () => '无法确认补派提示是否送达，已停止重发。',
+  'receipt-expired': () => '20 分钟内未能确认接手，本次不自动删除或归档。',
   'resumed-background': item => item.done === 'failed' ? '后台接续因报错停下了。打开接续会话查看。'
     : item.done ? '后台接续已跑完。打开接续会话查看结果。' : '接续在后台运行，界面没有自动切换。跑完后打开接续会话查看。',
-  'needs-open': () => '接续消息在排队。打开这个会话即开始，需要审批时在那里确认；没有自动开始就发一句“继续”。',
+  'needs-open': () => '接续消息在排队。打开这个会话即开始，需要审批时在那里确认。',
   forwarded: () => '原会话再次中断，新要求已转给接续会话。打开它查看进展。',
-  'forward-refused': () => '原会话的权限等设置和接续会话不同，新要求没有转发。请打开接续会话补充。',
+  'forward-refused': () => '已有接续会话，未能确认可以安全转发新要求。请检查接续会话。',
   'resume-unconfirmed': () => '接续消息还没确认送达。打开这个会话即可开始。',
   'app-server-profile': () => '原会话的权限等设置无法原样复原，没有交接。请回原会话处理，或新开会话。',
-  'app-server-failed': () => '多次未能准备接续会话，插件仍在重试。请确认 Codex 能正常启动。',
+  'app-server-failed': () => '准备接续会话失败。请确认 Codex 能正常启动。',
   'codex-missing': () => '找不到可用的 Codex 程序。安装或更新 Codex 后，在原会话发一条消息。',
   'missing-directory': () => '原工作目录已不存在。恢复目录后，在原会话发一条消息即可重新接续。',
   'history-unreadable': () => '读不全原会话记录，没有发送残缺的交接。请新开会话交代任务。',
@@ -126,6 +159,40 @@ function dismiss(item) {
   renderNotices()
 }
 
+function renderMeters(live, ids) {
+  const box=document.querySelector('#meter-panel')
+  if (!box) return
+  const items=onMac && options.usageMonitor!==false && live && runtime?.watching && Array.isArray(runtime.meters)
+    ? runtime.meters.filter(m=>m && ids.has(m.provider) && Object.hasOwn(clients,m.surface) && /^[a-f0-9]{6}$/.test(m.suffix) &&
+        [m.rounds,m.peak,m.quiet].every(n=>Number.isSafeInteger(n) && n>=0)) : []
+  box.hidden=!items.length
+  if (!items.length) return
+  const warning=items.filter(m=>m.level==='warning' || m.level==='limit').length
+  const quiet=items.filter(m=>m.quiet).length
+  box.dataset.alert=String(!!(warning || quiet))
+  document.querySelector('#meter-summary').textContent='近期会话 '+items.length+
+    (warning?' · '+warning+' 条用量预警':'')+(quiet?' · '+quiet+' 条暂无进展':'')
+  document.querySelector('#meter-rows').replaceChildren(...items.map(m=>{
+    const row=document.createElement('div'),name=document.createElement('strong')
+    const usage=document.createElement('span'),note=document.createElement('small')
+    name.textContent=(m.member && options.groupHandoff?'@'+m.member:clients[m.surface][0])+' · '+m.suffix+' · '+m.provider
+    const rounds = m.roundLimit ?? (m.contextLimit === 1000000 ? 140 : 100)
+    const context = m.contextLimit === 1000000 ? '1M' : (m.contextLimit ?? 250000) / 1000 + 'K'
+    const calls = Number.isSafeInteger(m.calls) && m.calls >= 0 ? ' · ' + m.calls + ' / ' + (m.callLimit ?? rounds) + ' 次调用' : ''
+    usage.textContent = m.rounds + ' / ' + rounds + ' 轮' + calls + ' · 输入峰值 ' + Number((m.peak / 1000).toFixed(1)) + 'K / ' + context
+    const messages=[]
+    if (m.level==='limit') messages.push('估算已达上限')
+    else if (m.level==='warning') messages.push('接近上限')
+    if (m.quiet) messages.push(m.quiet+' 分钟未见进展')
+    row.dataset.alert=String(!!messages.length)
+    if (m.closed) messages.push('本轮已结束')
+    note.textContent=messages.join(' · ')
+    note.hidden=!messages.length
+    row.replaceChildren(name,usage,note)
+    return row
+  }))
+}
+
 function renderNotices() {
   const list = (Array.isArray(runtime?.notices) ? runtime.notices : []).filter(item =>
     Object.hasOwn(outcomes, item?.status) && Date.now() - item.at < 3 * 86400000 && !dismissed.has(noticeKey(item)))
@@ -144,7 +211,7 @@ function renderNotices() {
     const desktop = openable.has(item.status) && item.surface === 'desktop'
     where.textContent = new Date(item.at).toLocaleString('zh-CN', {hour12: false}) +
       (terminal ? ' · 终端：codex resume ' + item.thread : ' · 会话 ' + item.thread) +
-      (desktop ? ' · 可按接续编号末四位查找' : '')
+      (desktop ? (onMac ? ' · 在原项目查找 Pirten 接续' : ' · 可按接续编号末四位查找') : '')
     const button = document.createElement('button')
     button.type = 'button'
     button.textContent = '知道了'
@@ -177,6 +244,8 @@ function renderClient(current, paused) {
 }
 
 const manualResults = {
+  'group-preparing': outcomes['group-preparing'](),
+  'group-check-needed': outcomes['group-check-needed'](),
   checking: '正在核对原对话和交接记录…',
   started: '新对话已接收交接消息。请在原项目查看进度。',
   duplicate: '已有接续任务，未重复发送。',
@@ -201,7 +270,8 @@ function renderManual(current, paused) {
       const option = document.createElement('option')
       const time = new Date(item.ended).toLocaleString('zh-CN', {hour12:false, hour:'2-digit', minute:'2-digit'})
       option.value = item.key
-      option.textContent = [time, clients[item.client][0], decodeURIComponent(item.project), item.suffix].join(' · ')
+      option.textContent = [time, clients[item.client][0], decodeURIComponent(item.project), item.suffix].join(' · ') +
+        (item.reuse ? ' · 复用分支查询对话' : '')
       manualSource.append(option)
     }
     manualSource.value = choices.some(item => item.key === before) ? before : ''
@@ -248,6 +318,7 @@ function renderStatus() {
     runtime?.stop?.at > (Number(options.resumeAfterStop) || 0)
   pause.hidden = !paused
   renderManual(current, paused)
+  renderMeters(current && active && !paused,ids)
   resumeStopped.disabled = !paused || fields.disabled
   reason.textContent = paused ? reasons[runtime.stop.category] || reasons.rejected : ''
   document.querySelector('#pause-time').textContent = paused
@@ -347,6 +418,10 @@ function render() {
   askBranch.disabled = !enabled.checked
   continueSubagents.checked = options.continueSubagents === true
   continueSubagents.disabled = !enabled.checked
+  for (const [key, input] of macSwitches) {
+    input.checked = key === 'usageMonitor' ? options[key] !== false : options[key] === true
+    input.disabled = !enabled.checked
+  }
   if (desktop) {
     desktop.checked = options.desktop === true
     desktop.disabled = !enabled.checked
@@ -508,6 +583,7 @@ fields.addEventListener('change', event => {
       ? {archiveOriginal: archiveOriginal.checked} : {}),
     protectTools: protectTools ? protectTools.checked : options.protectTools !== false,
     ...(onMac ? {askBranch:askBranch.checked, continueSubagents:continueSubagents.checked,
+      ...Object.fromEntries(macSwitches.map(([key, input]) => [key, input.checked])),
       desktop: desktop.checked, continueGoal: continueGoal.checked,
       belay: belay.checked, deleteBelayOriginal: belay.checked && deleteBelayOriginal.checked,
       archiveClosedBelay: belay.checked && archiveClosedBelay.checked,

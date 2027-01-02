@@ -4,8 +4,8 @@ import { appendFile, chmod, mkdir, mkdtemp, realpath, rm, writeFile } from 'node
 import os from 'node:os'
 import path from 'node:path'
 import { branchPrompt, candidate, findRollout, isCli, promptFor, readHandoff } from '../handoff.mjs'
-import { followUsage } from '../pirten.hooks.mjs'
-import { helperResult, launchMacHandoff, transfer } from '../launch.mjs'
+import { followUsage, installedOptions } from '../pirten.hooks.mjs'
+import { helperResult, launchMacHandoff, recoverWaiting, transfer } from '../launch.mjs'
 import { findCodex, findPython, macLaunchArgv, shellQuote } from '../mac-terminal.mjs'
 
 const time = new Date(2026, 0, 1, 12)
@@ -129,9 +129,26 @@ test('Mac CLI goes through the Mac guard without opening a desktop or CodexHost 
   const event = (type, payload) => JSON.stringify({timestamp: time, type, payload}) + '\n'
   const meta = {id, cwd: home, source: 'cli', originator: 'codex_cli_rs', model_provider: 'magpie'}
   const turn = {turn_id: 'end', cwd: home, model: request.model, approval_policy: 'on-request', sandbox_policy: {type: 'read-only'}}
-  await writeFile(file, event('session_meta', meta) + event('event_msg', {type: 'task_started', turn_id: 'end'}) +
-    event('turn_context', turn) + event('response_item', {type: 'message', role: 'user', content: [{type: 'input_text', text: '核对进度'}]}) +
-    event('event_msg', {type: 'task_complete', turn_id: 'end', error: {message: 'HTTP 400'}}))
+  async function record({source, settings, start, extra = '', message = 'HTTP 400'} = {}) {
+    await writeFile(file, event('session_meta', {...meta, ...source}) +
+      event('event_msg', {type: 'task_started', turn_id: 'end', ...start}) + event('turn_context', {...turn, ...settings}) +
+      event('response_item', {type: 'message', role: 'user', content: [{type: 'input_text', text: '核对进度'}]}) + extra +
+      event('event_msg', {type: 'task_complete', turn_id: 'end', error: {message}}))
+  }
+  const question = event('response_item', {type: 'function_call', name: 'request_user_input_async', call_id: 'pending'})
+  for (const testCase of [{source: {model_provider: 'openai'}}, {source: {thread_source: 'subagent'}},
+    {settings: {approval_policy: 'untrusted'}}, {settings: {model: 'other/example'}}, {extra: question}]) {
+    await record(testCase)
+    assert.equal(await readHandoff(home, file, request), undefined)
+  }
+  const start = {turn_attribution: {turn_trigger: 'goal'}}
+  await record({start})
+  assert.equal(await transfer(home, request, () => assert.fail('不应发送目标')), 'skipped')
+  const limit = '当前会话已达 80 轮上限，请新开会话继续'
+  await record({start, message: limit})
+  const limited = candidate({...row, err: limit}, +time, row.provider, 'codexhost', true, {extended: true})
+  assert.equal(await transfer(home, {...limited, cli: true}, () => assert.fail('不应发送目标')), 'cli-goal-stopped')
+  await record()
   assert.equal((await readHandoff(home, file, request)).surface, 'cli')
   assert.equal(await readHandoff(home, file, {...request, cli: false, desktop: true}), undefined)
   const deliver = async (actual, brief, saved, options) => {
@@ -142,6 +159,36 @@ test('Mac CLI goes through the Mac guard without opening a desktop or CodexHost 
   }
   assert.equal(await transfer(home, request, deliver), 'same-tab')
   assert.equal(await transfer(home, request, deliver), 'duplicate')
+
+  // 重载只能继续已打开的 CLI 标签页。即使记录大小相同，也不能交给其他客户端。
+  const marker = path.join(home, 'pirten-handoff', id + '.waiting.json')
+  const pending = {provider: row.provider, owner: String(process.pid), pid: process.pid, model: request.model,
+    target: id.slice(0, -1) + '2', created: +time}
+  await writeFile(marker, JSON.stringify(pending))
+  let resumes = 0
+  const resume = () => recoverWaiting(home, new Set([row.provider]), async () => { resumes++; return 0 }, +time, true)
+  assert.deepEqual(await resume(), [[id.slice(0, 8), 'same-tab-recovered']])
+  await record({source: {source: 'vscode', originator: 'codex-tui'}})
+  assert.deepEqual(await resume(), [])
+  assert.equal(resumes, 1)
+})
+
+test('本地插件与 GitHub 版并存时，守护只服从当前安装目录的开关', async t => {
+  const folder = await tempDir(t)
+  const github = {spec: 'github:jliushi/magpie-pirten-turn-guard', options: {enabled: true}}
+  const local = {spec: folder, options: {desktop: true, archiveOriginal: true}}
+  assert.equal(installedOptions([{...github, off: true}, local], folder + path.sep), local.options)
+  assert.equal(installedOptions([github, {...local, off: true}], folder), undefined)
+  assert.equal(installedOptions([github], folder), github.options)
+})
+
+test('终端遇到草稿、原会话新活动或首个按键已被认领时不能另开窗口', async () => {
+  const attempt = (code, current, claim) => launchMacHandoff({}, {}, '', {
+    backgroundCurrent: async () => current, claimTab: () => claim
+  }, async () => ({code}), () => assert.fail('意外打开了其他窗口'))
+  assert.equal(await attempt(22, true, true), 'composer-not-empty')
+  assert.equal(await attempt(28, false, true), 'session-changed')
+  assert.equal(await attempt(28, true, false), 'duplicate')
 })
 
 test('Mac terminal without Python can still open a checked new tab, except for opt-in branch questions', async () => {

@@ -125,23 +125,24 @@ function defaultMode(instructions = null) {
   return {mode: 'default', settings: {model, reasoning_effort: 'xhigh', developer_instructions: instructions}}
 }
 
-function fakeServers(root, calls, patch = {}, cold = {}) {
+function fakeServers(root, calls, patch = {}, cold = {}, provider = 'magpie') {
   let servers = 0
   const queue = []
+  const header = record('session_meta', meta(successor, {source: 'vscode', originator: 'pirten_guard', model_provider: provider}))
   const open = async (codex, env, work) => {
     const server = ++servers
     return work({
       async call(method, params) {
         calls.push({server, method, params})
         if (method === 'thread/start' || method === 'thread/resume') {
-          return {thread: {id: successor, source: 'vscode', originator: 'pirten_guard'}, model, modelProvider: 'magpie',
+          return {thread: {id: successor, source: 'vscode', originator: 'pirten_guard'}, model, modelProvider: provider,
             cwd: root, approvalPolicy: 'never', approvalsReviewer: 'user', reasoningEffort: 'xhigh',
             activePermissionProfile: {id: ':danger-full-access'}, sandbox: {type: 'dangerFullAccess'}, ...patch,
             ...(method === 'thread/resume' ? cold : {})}
         }
         // Codex writes a thread to disk with its first item.
         if (method === 'thread/inject_items') {
-          await writeFile(rolloutFile(root, successor), record('session_meta', meta(successor)))
+          await writeFile(rolloutFile(root, successor), header)
         }
         if (method === 'thread/settings/update') {
           // Codex 0.180 starts with no mode text. Explicitly applying the
@@ -150,10 +151,10 @@ function fakeServers(root, calls, patch = {}, cold = {}) {
           if (params.collaborationMode && mode.settings.developer_instructions === null) {
             mode.settings.developer_instructions = 'Built-in mode instructions'
           }
-          const thread_settings = {model, model_provider_id: 'magpie', approval_policy: params.approvalPolicy,
+          const thread_settings = {model, model_provider_id: provider, approval_policy: params.approvalPolicy,
             approvals_reviewer: 'user', reasoning_effort: params.effort, service_tier: params.serviceTier,
             permission_profile: {type: 'disabled'}, disabled_plugin_ids: params.disabledPluginIds, collaboration_mode: mode}
-          await writeFile(rolloutFile(root, successor), record('session_meta', meta(successor)) +
+          await writeFile(rolloutFile(root, successor), header +
             record('event_msg', {type: 'thread_settings_applied', thread_id: successor, thread_settings}))
         }
         if (method === 'thread/queue/list') return {data: [...queue]}
@@ -425,6 +426,10 @@ test('surfaces are recognised and a prepared thread chains only with its record'
   assert.equal(sessionSurface(meta(id), id), 'cli')
   assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'codex_vscode'}), id), undefined)
   assert.equal(sessionSurface(meta(id, {thread_source: 'subagent'}), id), undefined)
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'}), id), 'desktop')
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'codex_work_desktop', model_provider: 'openai'}), id), 'desktop')
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'pirten_guard', model_provider: 'openai'}), id), 'successor')
+  assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'codex-tui', model_provider: 'openai'}), id), undefined)
   assert.equal(sessionSurface(meta(id, {source: 'vscode', originator: 'pirten_guard'}), id), 'successor')
   const root = await home(t)
   const request = await stopped(root, id, {source: 'vscode', originator: 'pirten_guard'})
@@ -433,6 +438,39 @@ test('surfaces are recognised and a prepared thread chains only with its record'
   await mkdir(path.dirname(surfaceFile(root, id)), {recursive: true})
   await writeFile(surfaceFile(root, id), JSON.stringify({surface: 'cli', source: uuid(9)}))
   assert.equal((await readHandoff(root, file, request)).surface, 'cli')
+})
+
+test('Windows desktop handoff accepts standard openai provider threads', async t => {
+  const root = await home(t)
+  const request = await stopped(root, id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'})
+  const file = rolloutFile(root, id)
+  const result = await readHandoff(root, file, request)
+  assert.equal(result?.surface, 'desktop')
+  assert.equal(result?.modelProvider, 'openai')
+})
+
+test('Windows desktop handoff keeps the openai provider for the successor', async t => {
+  const root = await home(t)
+  const request = await stopped(root, id, {source: 'vscode', originator: 'Codex Desktop', model_provider: 'openai'},
+    {model_provider_id: 'openai'})
+  const result = await readHandoff(root, rolloutFile(root, id), request)
+  await mkdir(handoffFolder(root, id), {recursive: true})
+  const calls = []
+  const prepared = await successorFor(root, {
+    turn: result.turn, brief: result.brief, surface: result.surface, prompt: '继续', modelProvider: result.modelProvider,
+  }, ['codex'], fakeServers(root, calls, {}, {}, 'openai'))
+  assert.equal(prepared.thread, successor)
+  assert.equal(calls.find(call => call.method === 'thread/start')?.params.modelProvider, 'openai')
+  assert.equal(await observedClient(root, successor), 'desktop')
+})
+
+test('Windows accepts Codex Desktop backend-api response endpoints', () => {
+  assert.equal(candidate({...row, ep: '/backend-api/codex/responses', err: limit}, +time, provider)?.limit, true)
+  for (const ep of ['/backend-api/codex/responses', '/backend-api/codex/responses → /v1/responses']) {
+    assert.equal(supplierStop(rejected({ep}), providers)?.category, 'masking-placeholder')
+    assert.equal(supplierStop(rejected({ep, provider: 'other'}), providers), undefined)
+  }
+  assert.equal(candidate({...row, ep: '/backend-api/codex/responses/compact'}, +time, provider), undefined)
 })
 
 const rejected = (patch = {}) => ({...row, session: successor, native_session: successor, t: new Date(+time - 100).toISOString(),
@@ -483,7 +521,9 @@ test('rejections are judged before the same poll can schedule another continuati
 test('recorded client sources distinguish the shared TUI, independent TUI and desktop', async t => {
   const root = await home(t)
   for (const [patch, expected] of [[{}, 'cli'], [{source:'vscode'}, 'shared'],
-      [{source:'vscode', originator:'Codex Desktop'}, 'desktop'], [{thread_source:'subagent'}, undefined]]) {
+      [{source:'vscode', originator:'Codex Desktop'}, 'desktop'],
+      [{source:'vscode', originator:'Codex Desktop', model_provider:'openai'}, 'desktop'],
+      [{thread_source:'subagent'}, undefined]]) {
     await stopped(root, id, patch)
     assert.equal(await observedClient(root, id), expected)
   }

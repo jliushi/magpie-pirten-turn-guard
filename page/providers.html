@@ -27,6 +27,11 @@
       </div>
       <p id="client-detail" hidden></p>
     </div>
+    <details class="mac" id="meter-panel" hidden>
+      <summary id="meter-summary">近期会话</summary>
+      <div id="meter-rows"></div>
+      <small>任一用量达到估算上限的 85% 时提醒。轮数按成功响应统计，调用包含重发。实际限额以供应商为准。</small>
+    </details>
     <div id="notices" aria-live="polite" hidden></div>
     <div id="pause" hidden>
       <div><strong id="pause-reason"></strong><span id="pause-time"></span></div>
@@ -93,10 +98,29 @@
           <input id="askBranch" type="checkbox" role="switch">
         </label>
       <label class="mac">
+        <span>CodexHost 群聊成员自动接续</span>
+        <input id="groupHandoff" type="checkbox" role="switch" aria-describedby="group-note">
+      </label>
+      <p class="mac" id="group-note">按角色接续所选供应商的群任务，先读摘要，再由群聊补投消息。确认接手后按归档开关处理旧会话。需要使用模型额度。</p>
+      <label class="mac">
+        <span>显示轮数、上下文和进展提醒</span>
+        <input id="usageMonitor" type="checkbox" role="switch" checked>
+      </label>
+      <label class="mac">
+        <span>CodexHost 接续后自动跳到新对话</span>
+        <input id="followCodexHost" type="checkbox" role="switch" aria-describedby="follow-note">
+      </label>
+      <p class="mac" id="follow-note">需要启用 CodexHost 的「Pirten 接续跳转」扩展。只在原生窗口正在显示旧对话时切换。选择「仅后台」或查看其他对话时不会跳走。</p>
+      <label class="mac">
         <span>同时支持 Mac 上的 Codex 桌面端</span>
         <input id="desktop" type="checkbox" role="switch" aria-describedby="desktop-note">
       </label>
-      <p class="mac" id="desktop-note">在原项目创建新对话，自动打开并执行排队的交接消息。只接续经 Magpie 转发、无需审批且完全访问的本机普通对话。接续会使用所选供应商的额度。</p>
+      <p class="mac" id="desktop-note">在原项目排队接续。多次打开失败时，仅在无需审批、队列完整且无人接手时尝试后台运行。接续会使用所选供应商的额度。</p>
+      <label class="mac">
+        <span>接续本机 Orca 的 Codex 聊天</span>
+        <input id="orca" type="checkbox" role="switch" aria-describedby="orca-note">
+      </label>
+      <p class="mac" id="orca-note">在原工作区新建聊天，保留模型和思考强度。查询分支时合并到交接消息。启用自动归档后，等写入锁释放再归档 Codex 记录，Orca 标签保留。</p>
       <label class="mac">
         <span>同时支持本机 Belay 的 Codex 会话</span>
         <input id="belay" type="checkbox" role="switch">
@@ -132,6 +156,7 @@
         </label>
         <small id="archive-note">仅处理开启后的新接续。确认新对话已接手，且旧对话空闲后再归档。可从 Codex 的已归档列表恢复。</small>
         <small class="windows">仅限 Codex 桌面端。旧对话仍被占用时会暂时留在侧栏。</small>
+      <p class="mac">CodexHost 会等待原对话的后台命令退出。若只剩已核实的临时目录占位进程，最终接手对话完成并连续空闲 5 分钟后可归档。</p>
         <label class="mac">
           <span>子代理中断后通知主会话补派</span>
           <input id="continueSubagents" type="checkbox" role="switch" aria-describedby="child-note">
@@ -172,6 +197,7 @@
               <label><input type="checkbox" name="targets" value="subagent" checked>子代理</label>
               <label class="windows"><input type="checkbox" name="targets" value="exec" checked>codex exec</label>
               <label class="mac"><input type="checkbox" name="targets" value="codexhost" checked>CodexHost</label>
+              <label class="mac"><input type="checkbox" name="targets" value="orca" checked>Orca 聊天</label>
               <label class="mac"><input type="checkbox" name="targets" value="belay" checked>Belay</label>
             </div>
             <small>子代理单独生效，可只守护子代理。补派消息发往它所属的主会话。</small>
@@ -184,7 +210,7 @@
               <label><input type="checkbox" name="triggers" value="other" checked>其他 400</label>
             </div>
             <label>包含压缩失败<input id="includeCompaction" type="checkbox" role="switch" checked></label>
-            <small>GPT 实验上限为 130 轮 / 140 次调用 / 400K 输入。</small>
+            <small>GPT 单会话上限为 100 轮 / 100 次调用 / 250K 单次输入。</small>
             <h3>交接摘要</h3>
             <div class="sizes">
               <label>主会话提问<input id="userMessages" type="number" min="1" max="100" value="24"></label>
@@ -228,7 +254,7 @@
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>
-          <p class="mac">自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
+          <p class="mac">桌面端交接最多携带 6 张已发送的图片。未发送的草稿不会转交。自动归档适用于 Codex 桌面端和 CodexHost。确认读完摘要并收到模型响应后，等旧会话释放写入锁和后台命令再归档。目标接续仅用于 CodexHost。Belay 单独设置删除和同步归档。</p>
           <p class="mac">Codex 自动加载项目指令和环境信息。插件在本机读取 Git 分支，默认只发一条交接提示。开启额外提问后，先发「查询当前git分支」，等回答结束再发交接提示。</p>
           <p>新会话收到原任务、最新要求、进度和 Git 分支。插件先核对模型、审批和权限，设置一致时才会交接。</p>
           <p>子代理中断后，插件等父代理空闲，再把补派任务送到主会话或它的接续会话。多名子代理同时中断时会合并通知。</p>
@@ -250,7 +276,8 @@
         <details>
           <summary>空闲审查什么时候停止？</summary>
           <p>每个子代理独立满足 2 次有效提问和 15 次助手回复。同一任务轮内的追问只计一次，另需工具定义和完整的工具往返。未达标时在后台继续补审，无需打开子代理窗口。</p>
-          <p>主会话和只缺工具记录的子代理在 GPT 回复超过 120 次、其他模型超过 90 次时停止补审。</p>
+          <p>主会话和只缺工具记录的子代理在回复超过 90 次时停止补审。</p>
+          <p>主会话和子代理可能共用调用次数。供应商确认累计调用达到上限后，插件会停止该会话在这家供应商的补审。</p>
           <p>无法直发时，主会话可收到一条让原子代理继续的转交消息。只有原子代理的成功回复计入该子代理。每轮最多分派 3 个审查。</p>
           <p>每条提交只派一次。每次审查正常完成后重新计时。</p>
         </details>

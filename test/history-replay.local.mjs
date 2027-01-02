@@ -3,6 +3,7 @@ import * as zlib from 'node:zlib'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { scanLog, usageArchives } from '../logs.mjs'
+import { magpieConfigDir } from '../config.mjs'
 import { appendFile, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -14,7 +15,7 @@ import { supplierStop } from '../stop.mjs'
 import { successorFor } from '../successor.mjs'
 
 const codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
-const usageFile = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
+const usageFile = path.join(magpieConfigDir(), 'usage.jsonl')
 const reference = /pirten_ref:v[0-9]+:[A-Za-z0-9_-]+={0,2}/g
 
 async function requireLocalFile(file, label) {
@@ -639,8 +640,9 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
     await mkdir(path.join(root,'page'))
     const manifest = JSON.parse(await readFile(path.join(import.meta.dirname, '../package.json'), 'utf8'))
     for (const name of manifest.files.filter(name => name.endsWith('.mjs'))) {
-      await mkdir(path.dirname(path.join(root,name)), {recursive:true})
-      await copyFile(path.join(import.meta.dirname, '..', name), path.join(root, name))
+      const target = path.join(root, name)
+      await mkdir(path.dirname(target), {recursive:true})
+      await copyFile(path.join(import.meta.dirname, '..', name), target)
     }
     const options = {enabled:true, providers:slow.map(r => r.provider)}
     await writeFile(path.join(folder,'plugins.json'), JSON.stringify({plugins:[{spec:root, options}]}))
@@ -656,6 +658,7 @@ test('the loaded host watches past both recorded 20-minute requests and recovers
       import { readFileSync, appendFileSync, writeFileSync } from 'node:fs'
       import { setTimeout as wait } from 'node:timers/promises'
       os.homedir = () => process.cwd()
+      delete process.env.XDG_CONFIG_HOME
       process.env.CODEX_HOME = process.cwd()
       cp.spawn = cp.execFile = () => assert.fail('unexpected subprocess')
       fs.watch = () => { throw Error('no file events in this replay') }

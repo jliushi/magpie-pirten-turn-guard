@@ -23,15 +23,16 @@ import { clearNotice, notify, startStatus } from './runtime.mjs'
 import { continueSubagents, recoverSubagents, withdrawSubagents } from './subagent.mjs'
 import { observeChild } from './threads.mjs'
 import { pollDesktopArchives } from './windows-archive.mjs'
-import { continuation, inScope, installedPlugin } from './config.mjs'
+import { continuation, inScope, installedPlugin, magpieConfigDir } from './config.mjs'
 import { historyPanel } from './history.mjs'
 export { installedPlugin } from './config.mjs'
 import { isStopped, recordStop, supplierStop } from './stop.mjs'
 import { createNativeGuard } from './codex-watcher.mjs'
 
 const home = process.env.CODEX_HOME || path.join(os.homedir(), '.codex')
-const usage = path.join(os.homedir(), '.config', 'magpie', 'usage.jsonl')
-const config = path.join(path.dirname(usage), 'plugins.json')
+const configDir = magpieConfigDir()
+const usage = path.join(configDir, 'usage.jsonl')
+const config = path.join(configDir, 'plugins.json')
 const folder = fileURLToPath(new URL('.', import.meta.url))
 const idleHelper = fileURLToPath(new URL('./idle_review.py', import.meta.url))
 
@@ -94,7 +95,7 @@ export async function observedClient(home, id) {
       if (!line.trim()) continue
       const record = JSON.parse(line)
       const meta = record.payload
-      if (record.type !== 'session_meta' || meta?.id !== id || meta.model_provider !== 'magpie' ||
+      if (record.type !== 'session_meta' || meta?.id !== id ||
           (meta.thread_source && meta.thread_source !== 'user')) return
       return threadSurface(home, meta, id)
     }
@@ -230,7 +231,7 @@ function viewerEnabled() {
 
 const panel = historyPanel(home, {allowed: viewerEnabled})
 const pluginHost = process.versions.bun && !import.meta.main
-const refreshStatus = process.platform === 'win32' && pluginHost
+let refreshStatus = process.platform === 'win32' && pluginHost
   ? startStatus(home, () => Boolean(timer), observed, () => panel.read(viewerEnabled(), recentSession))
   : undefined
 
@@ -621,14 +622,20 @@ export function installedOptions(plugins, folder) {
 // installed copy on each scan and immediately before delivery. A partial write
 // throws, so the guard waits for a valid snapshot instead of trusting stale options.
 export function readPluginOptions(file, root) {
-  const {plugins} = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
-  if (!Array.isArray(plugins)) throw new Error('invalid-plugin-list')
-  return installedOptions(plugins, root)
+  try {
+    const {plugins} = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+    return installedOptions(plugins, root)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
 }
 
 const macGuard = process.platform === 'darwin' ? createGuard({
   home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config), observed,
-  statusPublisher: (dir, watching, state) => startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
+  statusPublisher(dir, watching, state) {
+    refreshStatus = startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
+    return refreshStatus
+  }
 }) : undefined
 
 if (pluginHost && (refreshStatus || macGuard)) {

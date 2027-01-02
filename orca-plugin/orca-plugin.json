@@ -1,0 +1,43 @@
+{
+  "manifestVersion": 2,
+  "id": "pirten-handoff",
+  "name": "Pirten 接续",
+  "version": "0.1.0",
+  "description": "仅处理 Mac 本机 Orca 的 Pirten Codex 聊天。显示用量，核实撞限或压缩失败后可在原工作区开新聊天，接手后按设置归档 Codex 记录。实际接续会使用模型额度。",
+  "engines": {
+    "orca": ">=1.4.329"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "pirten-handoff",
+        "title": "Pirten 接续",
+        "icon": "link",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "guard",
+        "icon": "link",
+        "text": "Pirten",
+        "tooltip": "打开右侧 Pirten 接续面板查看状态"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    }
+  ]
+}

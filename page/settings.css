@@ -52,6 +52,11 @@ p { color: var(--muted); margin: 10px 0 22px }
 }
 #client-method { color: var(--tint); font-size: 14px }
 #client-detail { font-size: 14px; margin: 6px 0 0; color: var(--ink); overflow-wrap: anywhere }
+#meter-panel { margin: 0 0 18px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; font-size: 14px }
+#meter-summary { cursor: pointer; font-weight: 600; overflow-wrap: anywhere }
+#meter-rows > div { display: grid; gap: 2px; padding: 9px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; font-variant-numeric: tabular-nums }
+#meter-rows { margin: 8px 0 4px }
+#meter-panel[data-alert="true"] summary, #meter-rows [data-alert="true"] small { color: light-dark(#915000, #ffd38b) }
 #pause-time { display: block; font-size: 12px; font-variant-numeric: tabular-nums }
 #notices { display: grid; gap: 8px; margin: 0 0 18px }
 #notices > div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 12px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; font-size: 14px }

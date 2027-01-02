@@ -4,10 +4,11 @@ import {mkdir,mkdtemp,readFile,writeFile,rm,realpath,appendFile} from 'node:fs/p
 import path from 'node:path'
 import os from 'node:os'
 import {candidate,readHandoff,cleanupReadBrief,branchPrompt,promptFor,surfaceFile} from '../handoff.mjs'
-import {launchDesktop,transfer} from '../launch.mjs'
+import {launchDesktop,transfer,watchMacRuns} from '../launch.mjs'
 import {archiveQueue,createGuard,followUsage} from '../pirten.hooks.mjs'
 import {createMacDesktop,openMacThread} from '../desktop.mjs'
 import {followUsage as monitor,cursorFile} from '../usage.mjs'
+import {readNotices} from '../runtime.mjs'
 import {supplierStop} from '../stop.mjs'
 
 const date=new Date(2026,11,25,15), start=date.getTime().toString(16).padStart(12,'0')
@@ -162,6 +163,28 @@ test('Mac 桌面端只接收已启用的桌面主会话，拒绝编辑器、其�
   }
 })
 
+test('Mac 原生后台终端接手后只按已登记的 CLI 来源续接和清理摘要，不触发桌面归档',async t=>{
+  const {home,file,dest,saved,response}=await fixture(t,{originator:'codex-tui',source:'cli',model_provider:'magpie'})
+  const route={...request,desktop:false,cli:true}
+  const result=await readHandoff(home,file,route)
+  assert.equal(result?.surface,'cli')
+  await mkdir(path.dirname(saved),{recursive:true})
+  await writeFile(saved,JSON.stringify(result.brief,null,2))
+  await writeFile(path.join(path.dirname(saved),'launch.lock'),'1')
+  await response()
+  await writeFile(dest,(await readFile(dest,'utf8')).replaceAll('"model_provider":"openai"','"model_provider":"magpie"')+
+    line('event_msg',{type:'task_complete',turn_id:'next',error:{message:err}}))
+  const next={...route,id:reader,background:true}
+  assert.equal(await readHandoff(home,dest,next),undefined)
+  assert.equal(await cleanupReadBrief(home,reader,'cli'),'unrelated')
+  await mkdir(path.dirname(surfaceFile(home,reader)),{recursive:true})
+  await writeFile(surfaceFile(home,reader),JSON.stringify({surface:'cli',source:id}))
+  assert.equal(await cleanupReadBrief(home,reader,'desktop'),'unrelated')
+  assert.equal(await cleanupReadBrief(home,reader,'cli',()=>assert.fail('终端不能触发归档')),'removed')
+  assert.equal(await readHandoff(home,dest,{...next,cli:false}),undefined)
+  assert.equal((await readHandoff(home,dest,next))?.surface,'cli')
+})
+
 test('Mac 监控只为已启用的桌面线程接受无前缀的模型名',async t=>{
   const {home,file,log}=await fixture(t)
   const row={...usage,req:'example'}
@@ -272,4 +295,115 @@ test('Mac 桌面端核实来源、交接回执和接手轮次，等待写入锁�
   ticket.claimArchive=()=>queue.claim(waiting)
   assert.equal(await desktop.archive(ticket,()=>true),'desktop-archived')
   assert.deepEqual(archived,[id]);assert.deepEqual(await queue.pending(),[])
+})
+
+async function backgroundFixture(t,tries=0) {
+  const fx=await fixture(t)
+  const {home,file,dest,saved,response}=fx
+  const folder=path.dirname(saved),runs=path.join(home,'pirten-handoff','desktop-runs')
+  const result=await readHandoff(home,file,request)
+  await mkdir(folder,{recursive:true});await mkdir(runs)
+  await writeFile(saved,JSON.stringify({...result.brief,sourceBytes:result.version.size},null,2))
+  await writeFile(path.join(folder,'launch.lock'),'1')
+  await writeFile(path.join(folder,'successor.json'),JSON.stringify({thread:reader,turn:'old',macProvider:request.provider,acked:true}))
+  await mkdir(path.dirname(surfaceFile(home,reader)))
+  await writeFile(surfaceFile(home,reader),JSON.stringify({source:id,surface:'desktop'}))
+  await response()
+  assert.equal(await cleanupReadBrief(home,reader,'desktop'),'removed')
+  const run=path.join(runs,id+'.json')
+  await writeFile(run,JSON.stringify({...request,thread:reader,turn:'old',sourceDigest:result.sourceDigest,last:'next',tries,at:+date}))
+  const calls=[]
+  const macDesktop={reuse:async(_result,_file,thread,action)=>{
+    assert.equal(thread,reader);assert.ok(await action.current());calls.push(action);return true
+  }}
+  return {...fx,run,macDesktop,calls,watch:async(now=61000)=>watchMacRuns(home,macDesktop,async()=>true,+date+now)}
+}
+
+test('仅后台转发在原项目唤醒已核对的队列，队列发生变化时保留消息且不打开窗口',async t=>{
+  const {home,file,dest}=await backgroundFixture(t)
+  const result=await readHandoff(home,file,request)
+  const source={id,source:'vscode',originator:'Codex Desktop',modelProvider:'openai',threadSource:'user',cwd:home,model,path:file,projectId:'project'}
+  const child={...source,id:reader,originator:'pirten_guard',path:dest}
+  for (const changed of [false,true]) {
+    const events=[],queue=[]
+    const server=async(_cmd,_env,run)=>run({holdForTurn(){},call:async(method,p)=>{
+      const old=p.threadId===id
+      switch(method){
+        case 'thread/read':return {thread:old?source:child}
+        case 'thread/goal/get':return {goal:null}
+        case 'thread/turns/list':return {data:old?[{id:'old',status:'failed',error:{message:err}}]:[{id:'next',status:'completed'}]}
+        case 'thread/queue/list':return {data:queue,nextCursor:changed && queue.length?'more':null}
+        case 'thread/queue/add':events.push('add');queue.push(p);return {}
+        case 'thread/resume':events.push('resume');return {thread:child,model,modelProvider:'openai',approvalPolicy:'never',sandbox:{type:'dangerFullAccess'},cwd:home}
+        default:throw new Error(method)
+      }
+    }})
+    const client=createMacDesktop(home,{codex:['test'],server,open:async()=>events.push('open')})
+    const status=await client.reuse(result,file,reader,{backgroundOnly:true,forward:true,clientId:'pirten-followup-test',
+      input:[{type:'text',text:'补充'}],last:'next',current:async()=>true})
+    assert.deepEqual(events,changed?['add']:['add','resume'])
+    assert.equal(status,changed?'needs-open':true)
+  }
+})
+
+test('Mac 后台只恢复已确认被中断的同一轮，双重轮询和重载不重复派发',async t=>{
+  const {watch,calls,run}=await backgroundFixture(t,2)
+  assert.equal(await watch(59000),false)
+  await Promise.all([watch(),watch()])
+  assert.equal(calls.length,1);assert.equal(calls[0].last,'next')
+  assert.match(calls[0].input[0].text,/^【Pirten 接续恢复】/)
+  assert.equal(JSON.parse(await readFile(run,'utf8')).tries,3)
+  await watch(130000);assert.equal(calls.length,1)
+})
+
+test('Mac 后台遵守三次上限、写入锁、主动停止和两端用户的新活动',async t=>{
+  for(const condition of ['max','lock','stop','user','source','finished']) {
+    const {home,dest,file,calls,watch}=await backgroundFixture(t,condition==='max'?3:0)
+    if(condition==='lock'){
+      const dir=path.join(home,'thread-writer-locks');await mkdir(dir);await writeFile(path.join(dir,reader+'.lock'),'')
+    }
+    if(condition==='stop') await appendFile(dest,line('event_msg',{type:'turn_aborted',turn_id:'next'}))
+    if(condition==='finished') await appendFile(dest,line('event_msg',{type:'task_complete',turn_id:'next'}))
+    if(condition==='source' || condition==='user') await appendFile(condition==='source'?file:dest,user('我已经继续了'))
+    await watch()
+    assert.equal(calls.length,0,condition)
+    const [notice]=await readNotices(home)
+    if(condition==='finished') assert.equal(notice.done,true)
+    else if(condition!=='lock') assert.equal(notice.status,'run-stopped',condition)
+  }
+})
+
+test('Mac 原会话再次撞限只补发新增指令，并阻止成功、取消或接手端新活动后的转发',async t=>{
+  for(const condition of ['limited','answered','interrupted','reader','unsafe','other-provider']) {
+    const {home,dest,file,calls,macDesktop,log}=await backgroundFixture(t)
+    await appendFile(dest,line('event_msg',{type:'task_complete',turn_id:'next'}))
+    if(condition==='reader') await appendFile(dest,user('已接管'))
+    if(condition==='answered' || condition==='interrupted') await appendFile(file,
+      line('event_msg',{type:'task_started',turn_id:'middle'})+user('手动操作')+
+      line('event_msg',{type:condition==='answered'?'task_complete':'turn_aborted',turn_id:'middle'}))
+    const extra=log.split('\n').slice(1).join('\n').replaceAll('"old"','"later"').replace('继续当前任务','只做增量')
+    await appendFile(file,condition==='unsafe'?extra.replace('danger-full-access','read-only'):extra)
+    const invoke=()=>transfer(home,{...request,macDesktop,provider:condition==='other-provider'?'else':request.provider})
+    if(condition==='limited') {
+      assert.equal(await invoke(),'forwarded');assert.equal(await invoke(),'duplicate')
+      assert.equal(calls.length,1);assert.match(calls[0].input[0].text,/只做增量/)
+      assert.doesNotMatch(calls[0].input[0].text,/继续当前任务/)
+    } else {
+      assert.equal(await invoke(),'forward-refused',condition);assert.equal(calls.length,0)
+    }
+  }
+})
+
+test('Mac 桌面端只带已发送的图片，拒图时不发送，摘要不写入图像数据',async t=>{
+  const {home,file,log}=await fixture(t)
+  const urls=Array.from({length:8},(_,i)=>'data:image/png;base64,'+Buffer.from('test'+i).toString('base64'))
+  const images=line('response_item',{type:'message',role:'user',content:urls.map(image_url=>({type:'input_image',image_url}))})
+  const body=log.replace(user('继续当前任务'),images)
+  await writeFile(file,body)
+  const read=()=>readHandoff(home,file,request)
+  const result=await read()
+  assert.deepEqual(result.turn.attachments.map(i=>i.url),[urls[0],...urls.slice(-5)])
+  assert.equal(result.brief.omittedImages,2);assert.ok(!JSON.stringify(result.brief).includes('base64'))
+  await writeFile(file,body.replace(err,'只收文本。'+err))
+  assert.equal((await read()).turn.attachments,undefined)
 })

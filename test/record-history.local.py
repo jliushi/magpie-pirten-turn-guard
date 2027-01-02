@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 HOME = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
-MAGPIE = Path.home() / ".config" / "magpie"
+MAGPIE = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "magpie"
 DATABASE = HOME / "pirten-replay" / "history.sqlite"
 PROVIDERS = {"pirten", "p2", "free.pirten.com", "api.pirten.com"}
 RETIRED_REJECTION = "脱敏代理用占位符替换真实内容"

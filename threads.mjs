@@ -2,6 +2,9 @@ import { existsSync } from 'node:fs'
 import path from 'node:path'
 import { threadId } from './successor.mjs'
 
+const supported = "(model_provider='magpie' OR (model_provider='openai' AND " +
+  "originator IN ('Codex Desktop','codex_work_desktop','pirten_guard')))"
+
 // Magpie runs hooks in Bun. Keep the database read-only and close the
 // connection between passes so Codex can checkpoint or replace it.
 export async function indexedThreads(home, since, childrenOnly = false) {
@@ -11,10 +14,10 @@ export async function indexedThreads(home, since, childrenOnly = false) {
   const db = new Database(file, {readonly: true})
   try {
     if (childrenOnly) {
-      return db.query("SELECT id, source FROM threads WHERE archived=0 AND model_provider='magpie' AND thread_source='subagent'").all()
+      return db.query("SELECT id, source FROM threads WHERE archived=0 AND thread_source='subagent' AND " + supported).all()
     }
     return db.query("SELECT id, rollout_path, archived, updated_at_ms, source, thread_source, originator FROM threads " +
-      "WHERE model_provider='magpie' AND (thread_source='subagent' OR source LIKE '%\"thread_spawn\"%' OR " +
+      "WHERE " + supported + " AND (thread_source='subagent' OR source LIKE '%\"thread_spawn\"%' OR " +
       "(archived=0 AND updated_at_ms>=? AND source IN ('cli','vscode'))) ORDER BY updated_at_ms").all(since)
   } finally {
     db.close()

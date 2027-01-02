@@ -12,7 +12,7 @@ function createHistoryPanel(save) {
     'same-tab': 'App Server · 原标签页', forwarded: 'App Server · 已转交',
     'needs-open': 'App Server · 等待打开', resumed: '已接续'
   }
-  const clients = {cli: '独立终端', shared: '共用终端', desktop: '桌面端', exec: 'codex exec', belay: 'Belay', codexhost: 'CodexHost'}
+  const clients = {cli: '独立终端', shared: '共用终端', desktop: '桌面端', exec: 'codex exec', belay: 'Belay', codexhost: 'CodexHost', orca: 'Orca'}
   const date = at => new Date(at).toLocaleString('zh-CN', {hour12:false})
   let rows = [], limit = 12, port, canView = false, previous
   function element(tag, text, className) {
@@ -106,7 +106,7 @@ function createHistoryPanel(save) {
       hook.textContent = data?.responseAt ? '网关 Hook 已收到响应' : data?.requestAt ? '网关 Hook 已收到请求' : '网关 Hook 待命'
       hook.dataset.live = String(Boolean(data?.requestAt))
       hook.title = data?.responseAt ? date(data.responseAt) : ''
-      byId('server-state').textContent = ['codexhost','belay'].includes(data?.client) ? '本机客户端接续'
+      byId('server-state').textContent = ['codexhost','belay','orca'].includes(data?.client) ? '本机客户端接续'
         : options.deliveryMode === 'background' ? 'App Server 仅后台'
         : options.deliveryMode === 'window' ? 'App Server 排队 · 原窗口优先' : 'App Server 自动接续'
       viewer.checked = options.historyViewer === true

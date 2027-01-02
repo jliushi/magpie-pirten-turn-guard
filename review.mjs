@@ -9,7 +9,8 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
 import * as zlib from 'node:zlib'
-import { isLocalCodexUsage, isModelRoute, sessionSurface, samePath, threadSurface } from './handoff.mjs'
+import { desktopOrigins, isLocalCodexUsage, isModelRoute, isResponsesEndpoint, sessionSurface, samePath,
+  sharedCallLimit, supportedModelProvider, threadSurface } from './handoff.mjs'
 import { scanLog, usageArchives } from './logs.mjs'
 import { sandboxFor, threadId, withServer, writerHeld } from './successor.mjs'
 import { indexedThreads, parentOf } from './threads.mjs'
@@ -18,6 +19,7 @@ const run = promisify(execFile)
 const idle = 30 * 60_000
 const childIdle = 30_000
 const retry = 10 * 60_000
+const replyLimit = 100
 const reviewHeadroom = 10
 const reviews = new Set()
 export const finishReviews = () => Promise.allSettled([...reviews])
@@ -47,13 +49,17 @@ async function* events(file) {
   } finally { input.destroy() }
 }
 
-export function indexResponse(index, row) {
-  if (!row?.response_id || !row.provider || row.status !== 200 || (row.kind && row.kind !== 'collab_spawn') ||
-      (row.upstream_status != null && row.upstream_status !== 200) ||
-      !isLocalCodexUsage(row, {includeGuard: true}) || row.ep?.split(' → ')[0] !== '/v1/responses') return
-  // A group route can hide the model. Use the served model when available.
+export function indexResponse(index, row, exhausted) {
+  if (!row?.provider || (row.kind && row.kind !== 'collab_spawn') ||
+      !isLocalCodexUsage(row, {includeGuard: true}) || !isResponsesEndpoint(row.ep)) return
+  // A cumulative call refusal applies to siblings. Never infer it from a
+  // local reply count, a context error or another supplier on the same root.
+  if (row.status === 400 && row.upstream_status === 400 && row.err_type !== 'agent_canceled' &&
+      sharedCallLimit(row.err)) {
+    exhausted?.add(row.session + ':' + row.provider)
+  }
+  if (!row.response_id || row.status !== 200 || (row.upstream_status != null && row.upstream_status !== 200)) return
   const model = row.req || row.provider + '/' + row.model
-  const replyLimit = /(?:^|\/)gpt(?:[\d._-]|$)/i.test(row.model || model) ? 130 : 100
   const entry = {session: row.session, model, replyLimit,
     provider: row.provider, tools: Boolean(row.up_parts?.tools)}
   const id = row.response_id
@@ -64,19 +70,22 @@ async function responseIndex(file, cache) {
   const archives = await usageArchives(file)
   const versions = await Promise.all(archives.map(stamp))
   if (!equal(cache.archives, {archives, versions})) {
-    const past = new Map()
+    const past = new Map(), exhausted = new Set()
     for (const name of archives) {
-      try { await scanLog(name, row => indexResponse(past, row)) }
+      try { await scanLog(name, row => indexResponse(past, row, exhausted)) }
       catch { report('worker', 'unreadable-archive') }
     }
     cache.past = past
+    cache.pastExhausted = exhausted
     cache.archives = {archives, versions}
     cache.live = undefined
   }
   const live = existsSync(file) ? await stamp(file) : null
   if (!equal(cache.live, live)) {
     const index = new Map(cache.past)
-    if (live) await scanLog(file, row => indexResponse(index, row))
+    const exhausted = new Set(cache.pastExhausted)
+    if (live) await scanLog(file, row => indexResponse(index, row, exhausted))
+    cache.exhausted = exhausted
     cache.index = index
     cache.live = live
   }
@@ -118,7 +127,7 @@ export async function summarize(records, id, index, observation = {}, home) {
     if (type === 'session_meta') {
       // A fork can embed its ancestors' headers before the child's first task.
       if (parent && !replies.size && item.id !== id && threadId.test(item.id)) continue
-      if (meta || item.id !== id || item.model_provider !== 'magpie') return
+      if (meta || item.id !== id || !supportedModelProvider(item)) return
       parent = item.source?.subagent?.thread_spawn?.parent_thread_id
       session = item.session_id || id
       if (!threadId.test(session)) return
@@ -127,7 +136,7 @@ export async function summarize(records, id, index, observation = {}, home) {
         if (!threadId.test(parent) || parent === id || (observation.parent && observation.parent !== parent) ||
             (item.parent_thread_id && item.parent_thread_id !== parent)) return
         trusted = item.thread_source === 'subagent' &&
-          ['codex-tui', 'Codex Desktop', 'codex_work_desktop', 'pirten_guard'].includes(item.originator)
+          (item.originator === 'codex-tui' || desktopOrigins.has(item.originator))
         Object.assign(observation, {parent, session})
       } else if (session !== id || observation.parent || !sessionSurface(item, id)) return
       meta = item
@@ -232,7 +241,7 @@ export async function summarize(records, id, index, observation = {}, home) {
   const surface = !parent && (home ? await threadSurface(home, meta, id) : sessionSurface(meta, id))
   const requiresOwner = !parent && !['cli', 'shared', 'exec'].includes(surface)
   return {thread: id, session, parent, turn: started, model: latest.model, provider: latest.provider, cwd, permissions,
-    replyLimit: latest.replyLimit, agentPath,
+    modelProvider: meta.model_provider, replyLimit: latest.replyLimit, agentPath,
     requiresOwner, finished: complete, direct: !(parent && meta.multi_agent_version === 'v2'), ...counts.get(latest.provider)}
 }
 
@@ -263,7 +272,7 @@ async function rollout(home, row) {
 }
 
 function sameThread(thread, target) {
-  return thread?.id === target.thread && thread.modelProvider === 'magpie' && thread.model === target.model &&
+  return thread?.id === target.thread && thread.modelProvider === target.modelProvider && thread.model === target.model &&
     thread.sessionId === target.session && (thread.parentThreadId ?? undefined) === target.parent &&
     thread.status?.type === 'idle' && (!thread.cwd || samePath(thread.cwd, target.cwd))
 }
@@ -511,6 +520,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         target = await summarize(events(file), id, index, record, home)
         if (!equal(version, await stamp(file))) continue
         status = reviewStatus(target, record, settings, time)
+        if (status === 'due' && cache.exhausted.has(target.session + ':' + target.provider)) status = 'session-limit'
         if (child) update(id, {...record, review: status})
         if (status !== 'due') {
           const next = status === 'waiting' ? target.finished + (child ? childIdle : idle) : Infinity
@@ -551,6 +561,7 @@ export function reviewScanner(home, usage, {lookup = indexedThreads, send = deli
         const owner = await summarize(events(rootFile), root.id, index, {}, home)
         if (!owner || owner.parent || owner.finished < since || !settings.providers.includes(owner.provider) ||
             time - Math.max(rootVersion.mtime, owner.finished) < childIdle) return 'parent-waiting'
+        if (cache.exhausted.has(owner.session + ':' + owner.provider)) return 'parent-limit'
         owner.relay = 'pirten-review-' + id + '-' + target.turn
         relay = {target: owner, file: rootFile, version: rootVersion}
         if (!await current()) return 'changed'

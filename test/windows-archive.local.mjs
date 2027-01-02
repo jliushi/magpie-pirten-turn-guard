@@ -1,4 +1,5 @@
-// Run with Bun on Windows. Uses a temporary CODEX_HOME and an HTTP server
+// Run with Bun on Windows, optionally with --openai for Desktop's built-in provider.
+// Uses a temporary CODEX_HOME and an HTTP server
 // bound to loopback only. No access to the user's gateway, sessions or keys.
 import assert from 'node:assert/strict'
 import {randomUUID} from 'node:crypto'
@@ -17,21 +18,31 @@ import {pollDesktopArchives} from '../windows-archive.mjs'
 const direct = process.argv.includes('--xingchi')
 const bin = process.argv.includes('--cli') ? [process.argv.at(-1)] : await findDesktopCodex()
 assert.ok(bin, 'Install Codex for Windows first')
+const openai = process.argv.includes('--openai')
+assert.ok(!(openai && direct), 'select one isolated route')
+const endpoint = openai ? '/backend-api/codex' : '/v1'
 const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pirten-local-desktop-')))
 const home = path.join(root,'.codex'), cwd = path.join(root,'workspace')
 const env = {HOME:root, USERPROFILE:root, CODEX_HOME:home, TEMP:root, TMP:root,
+  ...(openai && {OPENAI_API_KEY:randomUUID()}),
   GIT_ALLOW_PROTOCOL:'file', GIT_TERMINAL_PROMPT:'0', NO_PROXY:'127.0.0.1,localhost',
   HTTP_PROXY:'http://127.0.0.1:1', HTTPS_PROXY:'http://127.0.0.1:1',
   SystemRoot:process.env.SystemRoot, Path:process.env.PATH, ComSpec:process.env.ComSpec}
-const provider = direct ? 'isolated_direct' : 'magpie'
+const provider = direct ? 'isolated_direct' : openai ? 'openai' : 'magpie'
 const model = direct ? 'gpt-5.4' : 'isolated/example'
 const failure = direct ? '当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话。'
-  : '当前会话已达 130 轮上限，请新开会话继续。'
+  : '当前会话已达 100 轮上限，请新开会话继续。'
 const initial = 'local test ' + randomUUID()
 const methods = [], unexpected = []
 let guard, old, next, reader, source, calls = 0
 const local = createServer(async (req,res) => {
-  if (req.method !== 'POST' || req.url !== '/v1/responses') {
+  // The built-in provider tries a WebSocket upgrade before HTTP streaming.
+  if (openai && req.method === 'GET' && req.url === endpoint + '/responses' && req.headers.upgrade?.toLowerCase() === 'websocket') {
+    res.writeHead(426)
+    res.end()
+    return
+  }
+  if (req.method !== 'POST' || req.url !== endpoint + '/responses') {
     unexpected.push(req.method + ' ' + req.url.split('?')[0])
     res.writeHead(404)
     res.end()
@@ -99,12 +110,14 @@ try {
   await mkdir(cwd)
   await new Promise(resolve=>local.listen(0,'127.0.0.1',resolve))
   assert.equal(local.address().address, '127.0.0.1')
-  const url = 'http://' + local.address().address + ':' + local.address().port + '/v1'
+  const url = 'http://' + local.address().address + ':' + local.address().port + endpoint
   // Exercise a direct conversation on a machine with another default provider.
   const other = direct ? '[model_providers.magpie]\nname="unused"\nbase_url="'+url+'/unused"\nwire_api="responses"\n' : ''
-  await writeFile(path.join(home,'config.toml'), 'model="'+model+'"\nmodel_provider="magpie"\n' +
-    'check_for_update_on_startup=false\n'+other+'[model_providers.'+provider+']\nname="isolated"\nbase_url="'+url+'"\n' +
-    'wire_api="responses"\nrequest_max_retries=0\nstream_max_retries=0\n[features]\napps=false\nplugins=false\n[analytics]\nenabled=false\n')
+  const route = openai ? 'openai_base_url="'+url+'"' :
+    'model_provider="magpie"\n'+other+'[model_providers.'+provider+']\nname="isolated"\nbase_url="'+url+'"\n' +
+    'wire_api="responses"\nrequest_max_retries=0\nstream_max_retries=0'
+  await writeFile(path.join(home,'config.toml'), 'model="'+model+'"\ncheck_for_update_on_startup=false\n'+route+
+    '\n[features]\napps=false\nplugins=false\n[analytics]\nenabled=false\n')
   assert.equal(configuredXingchi(home).size, 0, 'production guard refuses all loopback addresses')
   old = await client()
   const result = await old.call('thread/start',{cwd,model,modelProvider:provider,sandbox:'danger-full-access',
@@ -114,7 +127,7 @@ try {
   const failed = await completed(source)
   assert.ok(failed.payload.error?.message.includes(failure),failed.payload.error?.message)
   const usage = {t:failed.timestamp,ms:0,agent:'codex',session:source,provider:'isolated',req:model,
-    status:400,upstream_status:400,ep:'/v1/responses',err:failure}
+    status:400,upstream_status:400,ep:endpoint+'/responses',err:failure}
   const original = await findRollout(home, source)
   const before = await readFile(original)
   // Only the guard's read-only verification sees a fixture URL. Codex's

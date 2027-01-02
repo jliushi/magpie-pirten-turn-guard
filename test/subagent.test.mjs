@@ -81,6 +81,7 @@ test('only a rejected subagent request of a selected supplier starts a subagent 
     assert.equal(childCandidate({...row, ...patch}, +time, provider), undefined, JSON.stringify(patch))
   }
   assert.equal(childCandidate(row, +time + 61_000, provider), undefined)
+  assert.equal(childCandidate({...row, ep: '/backend-api/codex/responses'}, +time, provider)?.child, true)
   // The plugin's own background server names its requests after itself.
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider), undefined)
   assert.equal(childCandidate({...row, agent: 'pirten_guard'}, +time, provider, undefined, true).child, true)
@@ -129,9 +130,31 @@ test('parallel failures share one visible message on the root, sent only once', 
   assert.equal(await continueSubagents(home, request, options), 'duplicate')
 })
 
+for (const cap of [100, 140])
+test(`a ${cap}-call refusal asks the parent to continue in an independent Codex session`, async t => {
+  const {home} = await setup(t, {
+    [root]: rootMeta + started('root') + spawned(child) + completed('root', false, 900),
+    [child]: failedThread(child)
+  })
+  const {options, added} = harness()
+  const err = `pirten: 本会话累计调用已达 ${cap} 次上限，跨日不清零，重发也可能计次。请新开会话继续。`
+  const failure = childCandidate({...row, err}, +time, provider)
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
+  const text = added()[0].params.input[0].text
+  assert.match(text, /独立的新 Codex 会话/)
+  assert.doesNotMatch(text, cap === 100 ? /140 次/ : /100 次/)
+  assert.doesNotMatch(text, /请派新的子代理/)
+  assert.ok(text.includes(child + '.brief.json'))
+  const [recovered] = await recoverSubagents(home, new Set([provider]), 0, +time + 3000)
+  assert.equal(recovered.sharedLimit, true)
+  assert.equal(await continueSubagents(home, recovered, options), 'subagent-queued')
+  assert.equal(added().length, 1)
+})
+
 test('independent subagent scope, custom notices and recovery from the child record alone', async t => {
+  // Older pending requests omit the shared limit. The failed turn still has the supplier message.
   const {home} = await setup(t, {[root]:rootMeta + started('root') + spawned(child) + completed('root', false, 900),
-    [child]:failedThread(child)})
+    [child]:failedThread(child).replace(limit, '本会话累计调用已达100次上限，请新开会话继续。')})
   const {options, added} = harness()
   const skipped = {...request, preferences:continuation({targets:['cli']})}
   assert.equal(await continueSubagents(home, skipped, options), 'out-of-scope')
@@ -145,25 +168,36 @@ test('independent subagent scope, custom notices and recovery from the child rec
     '【Pirten 子代理接续】核对 ' + root + ' 的 1 项失败任务\n「Ada」见「' + brief + '」 供应商 pirten')
   const [pending] = await recoverSubagents(home, new Set([provider]), 0, +time + 1000)
   assert.equal(pending.trigger, 'turn')
+  assert.equal(pending.sharedLimit, true)
   assert.equal(await continueSubagents(home, {...pending, preferences}, options), 'subagent-queued')
   assert.equal(added().length, 1)
   assert.deepEqual(await recoverSubagents(home, new Set([provider]), +time, +time + 1000), [])
 })
 
-test('an idle shared parent runs the exact queued notice without a window or a second submission', async t => {
+for (const modelProvider of ['magpie', 'openai'])
+test('an idle shared parent runs the exact queued notice once via ' + modelProvider, async t => {
+  const desktop = modelProvider === 'openai'
+  const client = {model_provider: modelProvider, originator: 'codex_work_desktop'}
+  const parent = desktop ? meta(root, {...client, source:'vscode', thread_source:'user'}) : rootMeta
+  const task = desktop ? meta(child, {...client, thread_source:'subagent', session_id:root,
+    source:{subagent:{thread_spawn:{parent_thread_id:root}}}}) + started('work') + context('work') +
+    message('user', '检查支付模块') + completed('work', true) : failedThread(child)
+  const failure = desktop ? childCandidate({...row, ep:'/backend-api/codex/responses'}, +time, provider) : request
   const {home, file} = await setup(t, {
-    [root]: rootMeta + started('root') + context('root') + spawned(child) + completed('root', false, 900),
-    [child]: failedThread(child)
+    [root]: parent + started('root') + context('root') + spawned(child) + completed('root', false, 900),
+    [child]: task
   })
+  assert.deepEqual((await failedChildren(home, failure)).map(item => item.child), [child])
   await mkdir(path.join(home, 'thread-writer-locks', root + '.lock'), {recursive:true})
   const {options, added, entries} = harness({deliveryMode:'background'})
   const start = options.start, runs = []
   let busy = true
+  let ownerProvider = modelProvider
   options.start = (_cmd, _env, _timeout, shared) => {
     const app = start()
     if (!shared) return app
     return {...app, async call(method, params) {
-      if (method === 'thread/read') return {thread:{id:root, modelProvider:'magpie', model:request.model,
+      if (method === 'thread/read') return {thread:{id:root, modelProvider:ownerProvider, model:request.model,
         status:{type:busy ? 'active' : 'idle'}, canAcceptDirectInput:true}}
       if (method === 'thread/turns/list') return {data:[{id:'root',status:'completed'}]}
       if (method === 'thread/queue/start') {
@@ -174,13 +208,16 @@ test('an idle shared parent runs the exact queued notice without a window or a s
       return app.call(method, params)
     }}
   }
-  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
   busy = false
+  ownerProvider = desktop ? 'magpie' : 'openai'
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
+  ownerProvider = modelProvider
   entries.push({id:'another',clientUserMessageId:'user-input'})
-  assert.equal(await continueSubagents(home, request, options), 'subagent-queued')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-queued')
   entries.pop()
   assert.deepEqual(runs, [])
-  assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
+  assert.equal(await continueSubagents(home, failure, options), 'subagent-resumed')
   assert.deepEqual(runs, [{threadId:root,queuedSubmissionId:'q0'}])
   assert.equal(added().length, 1)
 })
@@ -207,6 +244,33 @@ test('a child notice can wake its unattended plugin successor after the writer l
   }
   assert.equal(await continueSubagents(home, request, options), 'subagent-resumed')
   assert.equal(added().length, 1)
+})
+
+test('Mac 只唤醒本插件的空闲接续线程，持有写锁时不启动 Windows 共享通道',async t=>{
+  const r=childCandidate(row,+time,provider,60000,false,{target:'codexhost',desktop:false})
+  const parent=meta(root,{source:'vscode',originator:'pirten_guard',cwd:'/work'})+started('root')+
+    record('turn_context',{turn_id:'root',model:r.model,cwd:'/work',approval_policy:'never',sandbox_policy:{type:'danger-full-access'}})+
+    message('user',promptFor(next,'brief.json'))+spawned(child)+completed('root',false,900)
+  const {home,file}=await setup(t,{[root]:parent,[child]:failedThread(child)})
+  await mkdir(path.dirname(surfaceFile(home,root)),{recursive:true})
+  await writeFile(surfaceFile(home,root),JSON.stringify({source:next,surface:'cli'}))
+  const lock=path.join(home,'thread-writer-locks',root+'.lock')
+  await mkdir(path.dirname(lock));await writeFile(lock,'held')
+  const {options,added,entries}=harness({mac:{desktop:false},deliveryMode:'background'})
+  const start=options.start;let shared=0,wakes=0
+  options.start=(...args)=>{if(args[3])shared++;return start()}
+  options.wake=async(dir,{beforeResume})=>{
+    wakes++
+    const app={call:async method=>({data:method==='thread/queue/list'?entries:[{id:'root',status:'completed'}]})}
+    assert.equal(await beforeResume(app),true)
+    await appendFile(file(root),message('user',entries[0].input[0].text,2500))
+    return true
+  }
+  assert.equal(await continueSubagents(home,r,options),'subagent-queued')
+  assert.equal(shared,0);assert.equal(wakes,0)
+  await rm(lock)
+  assert.equal(await continueSubagents(home,r,options),'subagent-resumed')
+  assert.equal(wakes,1);assert.equal(shared,0);assert.equal(added().length,1)
 })
 
 test('a re-tasked subagent gets no message', async t => {
@@ -241,6 +305,13 @@ test('the message waits for the parent turn; a pause cancels it and withdraws a 
   const second = harness({allowed: async () => false})
   assert.equal(await continueSubagents(paused.home, request, second.options), 'cancelled')
   assert.deepEqual(second.calls, [])
+
+  const checked = await setup(t, {...threads, [root]:threads[root] + completed('root', false, 900)})
+  const last = harness()
+  last.options.allowed = async () => !last.calls.some(call => call.method === 'thread/queue/list')
+  assert.equal(await continueSubagents(checked.home, request, last.options), 'cancelled')
+  assert.equal(await status(checked.home, child), 'cancelled')
+  assert.deepEqual(last.added(), [])
 })
 
 test('a root that hit its own limit gets the message on its continuation, never on itself', async t => {
@@ -348,14 +419,17 @@ test('a waiting subagent failure survives a host restart in the usage cursor', a
   }
   const first = boot()
   await first.read(+time, new Set([provider]))
-  await appendFile(usage, JSON.stringify(row) + '\n')
+  const rejected = {...row, err: '本会话累计调用已达 100 次上限，请新开会话继续。'}
+  await appendFile(usage, JSON.stringify(rejected) + '\n')
   await first.read(+time, new Set([provider]))
-  assert.deepEqual(first.seen, [request])
+  assert.deepEqual(first.seen, [childCandidate(rejected, +time, provider)])
+  assert.equal(first.seen[0].sharedLimit, true)
   // Much later, with no newer traffic, a new host still has it until it completes.
   const second = boot()
   await second.read(+time + 3600_000, new Set([provider]))
   assert.equal(second.seen.length, 1)
   assert.equal(second.seen[0].child, true)
+  assert.equal(second.seen[0].sharedLimit, true)
   second.read.complete(second.seen[0])
   await second.read(+time + 3600_000, new Set([provider]))
   const third = boot()
@@ -822,7 +896,9 @@ test('Mac 子任务只从匹配的主会话通知，Belay 与 CodexHost 使用�
     assert.equal(await continueSubagents(home,r,options),'duplicate')
     assert.equal(added().length,host==='desktop'?1:0)
     assert.equal(calls.length,host==='desktop'?0:1)
-    assert.match(calls[0]||added()[0].params.input[0].text,childNotice)
+    const text = calls[0] || added()[0].params.input[0].text
+    assert.match(text, childNotice)
+    assert.ok(text.includes(path.join(home, 'pirten-handoff', 'children', child + '.brief.json')))
   }
 })
 

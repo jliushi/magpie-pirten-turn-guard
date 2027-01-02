@@ -2,6 +2,8 @@
 // files. Publish a fixed set of non-executable fields without dialogue text.
 import { mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import {randomUUID} from 'node:crypto'
+import {setTimeout as sleep} from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { readStop } from './stop.mjs'
 
@@ -12,10 +14,19 @@ const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12
 // separate ones for sub-agents and drafts, until replaced, cleared or expired.
 export { installedPlugin } from './config.mjs'
 
+// Outcomes the user should know about. Each source keeps its latest one, plus
+// separate ones for sub-agents and drafts, until replaced, cleared or expired.
 export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-server-profile', 'missing-directory',
   'codex-missing', 'history-unreadable', 'subagent-queued', 'subagent-interrupted', 'draft-cut', 'early-limit',
   'resume-unconfirmed', 'app-server-failed', 'forwarded', 'forward-refused', 'subagent-early-limit',
-  'subagent-loop-guard', 'run-stopped'])
+  'subagent-loop-guard', 'run-stopped',
+  'handoff-started', 'handoff-stopped', 'handoff-unconfirmed', 'client-unavailable',
+  'group-preparing', 'group-confirming', 'group-resumed', 'group-check-needed',
+  'archive-waiting-commands', 'archive-waiting-reader', 'archive-idle-countdown', 'desktop-waiting-writer', 'archive-skipped', 'archive-unconfirmed',
+  'codexhost-archived', 'desktop-archived', 'orca-archived', 'belay-delete-waiting', 'belay-delete-waiting-host',
+  'belay-delete-skipped', 'belay-delete-unconfirmed', 'belay-source-gone', 'belay-deleted',
+  'belay-codex-archived', 'belay-codex-skipped', 'belay-codex-unconfirmed', 'belay-codex-unavailable',
+  'subagent-unconfirmed', 'receipt-expired'])
 export const noticeAge = 3 * 24 * 60 * 60_000
 const noticeFolder = home => path.join(home, 'pirten-handoff', 'notices')
 const noticeFile = (home, source, kind) => path.join(noticeFolder(home), source + (kind ? '.' + kind : '') + '.json')
@@ -35,7 +46,7 @@ export async function notify(home, source, status, {thread = source, surface, do
   // failure (`event`) is news again.
   const at = event !== undefined && prior?.event === event && prior.status === status && prior.thread === thread &&
     Boolean(prior.done) === Boolean(done) ? prior.at : Date.now()
-  const tmp = file + '.' + process.pid + '.' + Date.now() + '.tmp'
+  const tmp = file + '.' + randomUUID() + '.tmp'
   await writeFile(tmp, JSON.stringify({source, status, thread, surface, done, kind, event, at}), {mode: 0o600})
   try { await rename(tmp, file) } finally { await rm(tmp, {force: true}) }
 }
@@ -65,17 +76,29 @@ export async function readNotices(home, now = Date.now()) {
   return found.sort((a, b) => b.at - a.at)
 }
 
-export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, requestAt, responseAt, xingchi,
+export async function publish({watching, stop, client, delivery, reviewAvailable, manual, notices, meters, xingchi, requestAt, responseAt,
     history, at = Date.now()}, folder = page) {
   const shown = notices?.length ? notices.slice(0, 8)
     .map(({status, thread, surface, done, at}) => ({status, thread, surface, done, at})) : undefined
-  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown,
+  const readings=meters?.slice(0,6).map(({suffix,provider,member,surface,rounds,calls,roundLimit,callLimit,peak,contextLimit,quiet,closed,level})=>
+    ({suffix,provider,member,surface,rounds,calls,roundLimit,callLimit,peak,contextLimit,quiet,closed,level}))
+  const data = Buffer.from(JSON.stringify({at, watching, stop, client, delivery, reviewAvailable, manual, notices: shown, meters:readings,
     requestAt, responseAt, history, xingchi}))
     .toString('base64')
-  const tmp = path.join(folder, 'runtime.' + process.pid + '.' + Date.now() + '.tmp')
+  const tmp = path.join(folder, 'runtime.' + randomUUID() + '.tmp')
   await writeFile(tmp, ':root{--pirten-runtime:' + data + '}\n', {mode: 0o600, flag: 'wx'})
   try {
-    await rename(tmp, path.join(folder, 'runtime.css'))
+    // Windows can deny replacement while the Magpie page is reading the CSS.
+    // Retry the same snapshot so a switch-off isn't shown as still listening.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await rename(tmp, path.join(folder, 'runtime.css'))
+        break
+      } catch (error) {
+        if (process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || attempt >= 4) throw error
+        await sleep(40 * 2 ** attempt)
+      }
+    }
   } catch (error) {
     await rm(tmp, {force: true})
     throw error

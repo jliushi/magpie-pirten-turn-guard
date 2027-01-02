@@ -1,7 +1,7 @@
 // Only explicit supplier restrictions can pause unrelated conversations.
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { agentKinds, isLocalCodexUsage } from './handoff.mjs'
+import { agentKinds, isLocalCodexUsage, isResponsesEndpoint } from './handoff.mjs'
 
 // Rate limits, timeouts and client cancellations say nothing about the request.
 const transient = new Set([408, 409, 425, 429, 499])
@@ -31,10 +31,8 @@ const rejected = status => Number.isInteger(status) && status >= 400 && status <
 // wrote the latest message. A local error has no upstream status.
 export function supplierStop(row, providers, resumedAt = 0, mac) {
   const target=mac?.belay && row?.agent==='belay' ? 'belay' : {includeGuard:true}
-  const endpoint=typeof row?.ep==='string' ? row.ep.split(' → ')[0] : ''
   if (!providers.has(row?.provider) || (row.kind && !agentKinds.has(row.kind)) ||
-      !isLocalCodexUsage(row,target) ||
-      (endpoint!=='/v1/responses' && !(mac && endpoint==='/backend-api/codex/responses')) ||
+      !isLocalCodexUsage(row,target) || !isResponsesEndpoint(row.ep) ||
       row.err_type === 'agent_canceled' || !rejected(row.status) || !rejected(row.upstream_status)) return
   const ended = Date.parse(row.t) + Number(row.ms)
   if (!Number.isFinite(ended) || ended <= (Number(resumedAt) || 0)) return

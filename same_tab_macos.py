@@ -1721,7 +1721,7 @@ def submit(pid, locks, lock, model, text, current=lambda: True, *, replacement=N
 
 def branch_state(file, sid, model, question):
     """Read only the fresh thread. Never treat a tool return as a finished turn."""
-    asked = False
+    verified = asked = False
     turn_id = None
     complete = False
     with file.open("rb") as stream:
@@ -1732,8 +1732,10 @@ def branch_state(file, sid, model, question):
             data = event.get("payload") or {}
             kind = data.get("type")
             if event["type"] == "session_meta":
-                if data.get("id") != sid or data.get("originator") not in CLI_ORIGINATORS:
+                if (data.get("id") != sid or data.get("source") != "cli" or data.get("originator") not in CLI_ORIGINATORS
+                        or data.get("model_provider") != "magpie" or data.get("thread_source") not in (None, "user")):
                     return "stop"
+                verified = True
             elif event["type"] == "turn_context" and data.get("model") != model:
                 return "stop"
             elif event["type"] == "event_msg":
@@ -1755,7 +1757,7 @@ def branch_state(file, sid, model, question):
                 if asked or text != question:
                     return "stop"
                 asked = True
-    return "ready" if complete else "waiting"
+    return "ready" if verified and complete else "waiting"
 
 
 def queued_handoff(pid, lock, model, question, prompt):

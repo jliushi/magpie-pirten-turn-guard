@@ -150,8 +150,8 @@ export function sandboxFor(policy) {
 }
 
 // The settings readHandoff chose: the failed turn's, with the user's later choices.
-function threadOptions(turn, cwd, desktop) {
-  const provider = turn.directProvider || desktop?.modelProvider || 'magpie'
+function threadOptions(turn, cwd, modelProvider, desktop) {
+  const provider = turn.directProvider || modelProvider || desktop?.modelProvider || 'magpie'
   const prior = turn.applied || {}
   const policy = sandboxFor(turn.sandbox_policy)
   const model = turn.model
@@ -230,7 +230,7 @@ function checkThread(response, options, id) {
 // Read the settings persisted by Codex itself. Some versions report serviceTier=null
 // over RPC even when the thread has an explicit priority tier in its rollout.
 // Returns the cosmetic settings that did not stick.
-async function checkPersisted(home, thread, turn, update, provider = turn.directProvider || 'magpie') {
+async function checkPersisted(home, thread, turn, {start, update}) {
   const file = await findRollout(home, thread)
   if (!file) profileError('settings')
   let applied, context
@@ -251,7 +251,7 @@ async function checkPersisted(home, thread, turn, update, provider = turn.direct
     profileError('sandbox')
   }
   if (applied.model !== turn.model) profileError('model')
-  if (applied.model_provider_id !== provider) profileError('provider')
+  if (applied.model_provider_id !== start.modelProvider) profileError('provider')
   // The desktop app adds each thread its own visualisation folder.
   const own = path.join(home, 'visualizations').toLowerCase()
   const roots = list => (list || []).filter(root => !String(root).toLowerCase().startsWith(own))
@@ -299,7 +299,7 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   if (options.update.permissions && resumed.activePermissionProfile?.id !== options.update.permissions) {
     profileError('permissions')
   }
-  const differing = new Set(await checkPersisted(home, thread, turn, options.update, options.start.modelProvider))
+  const differing = new Set(await checkPersisted(home, thread, turn, options))
   if (options.update.effort && resumed.reasoningEffort !== options.update.effort) differing.add('reasoning-effort')
   if (resumed.serviceTier && tier(resumed.serviceTier) !== tier(options.update.serviceTier)) differing.add('service-tier')
   if (differing.size && !noted.has(thread)) {
@@ -314,9 +314,9 @@ async function checkDirectRoute(server, turn, cwd) {
   if (!directXingchi(config, turn.directProvider)) profileError('direct-provider')
 }
 
-export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop}, open = withServer) {
+export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop, modelProvider}, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
-  const options = threadOptions(turn, cwd, desktop)
+  const options = threadOptions(turn, cwd, modelProvider, desktop)
   const thread = await open(codex, environment(home), async server => {
     await checkDirectRoute(server, turn, cwd)
     // On a retry the caller has already checked that no message is queued.
@@ -422,7 +422,7 @@ export async function handoffStarted(home, thread, source) {
 
 // Keep the thread identity before adding input, so a cancelled or interrupted
 // preparation can always be reconciled without creating a second task.
-export async function successorFor(home, {turn, brief, prompt, surface, current, key, desktop}, codex, open = withServer) {
+export async function successorFor(home, {turn, brief, prompt, surface, current, key, desktop, modelProvider}, codex, open = withServer) {
   const source = brief.source
   const saved = path.join(handoffFolder(home, source, key), 'successor.json')
   const env = environment(home)
@@ -450,17 +450,23 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     await remember(true, true)
   }
   // Both servers open the same queue by thread id, without sending text.
-  async function activate(shared = true, {onTurn} = {}) {
+  async function activate(shared = true, {onTurn, check} = {}) {
     if (await started()) return true
     // Nobody can approve anything in a background server.
     if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
-    const settings = resumeSettings(threadOptions(turn, brief.cwd, desktop))
+    const options = threadOptions(turn, brief.cwd, modelProvider, desktop)
     return open(codex, env, async server => {
-      const {matches, foreign} = await waitingMessage(server)
+      // The Mac client verifies both threads and the exact queue before starting in the background.
+      if (desktop && !shared && !await check?.(server)) return false
+      const {matches, foreign} = desktop ? await queueState(server, thread, source) : await waitingMessage(server)
       if (foreign || matches.length !== 1 || !await allowed()) return false
       await remember(true, false, false, false, true)
       if (!shared) server.holdForTurn(thread, onTurn)
-      const reply = await server.call('thread/resume', {...settings, threadId: thread, excludeTurns: true})
+      const reply = await server.call('thread/resume', {...resumeSettings(options), threadId: thread, excludeTurns: true})
+      if (desktop) {
+        try { checkThread(reply, options, thread) }
+        catch (error) { await server.close?.(); throw error }
+      }
       return reply?.thread?.id === thread
     }, shared)
   }
@@ -530,7 +536,7 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
   // prepared. Its queued message must not run under the old ones.
   async function outdated() {
     try {
-      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd, desktop).update, desktop?.modelProvider)
+      await checkPersisted(home, thread, turn, threadOptions(turn, brief.cwd, modelProvider, desktop))
       return false
     } catch (error) {
       if (error.message === 'app-server-profile') return true
@@ -560,9 +566,9 @@ export async function successorFor(home, {turn, brief, prompt, surface, current,
     if (prior.submitted !== false) return {...prepared(), confirming: true}
   }
   if (!prior || prior.initializing) {
-    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title, desktop}, open)
+    await prepareSuccessor(codex, home, {turn, cwd: brief.cwd, existing: thread, saveTarget, title, desktop, modelProvider}, open)
   } else if (!desktop || !(await inspect()).branches.length) {
-    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, desktop), open)
+    await verifyEmptyThread(codex, home, thread, turn, threadOptions(turn, brief.cwd, modelProvider, desktop), open)
   }
   await mkdir(path.dirname(surfaceFile(home, thread)), {recursive: true, mode: 0o700})
   await writeFile(surfaceFile(home, thread), JSON.stringify({surface, source, key,
@@ -628,10 +634,10 @@ export async function writerHeld(home, thread) {
 
 // Load an existing successor with its checked settings, so Codex runs what is
 // queued. `input` also starts a turn, to continue a run that was cut off.
-export async function resumeThread(codex, home, {turn, cwd, thread, input, clientId, onTurn, beforeResume}, shared, open = withServer) {
+export async function resumeThread(codex, home, {turn, cwd, thread, modelProvider, desktop, input, clientId, onTurn, beforeResume}, shared, open = withServer) {
   if (!codex) throw new Error('app-server-missing')
   if (!shared && turn.approval_policy !== 'never') throw new Error('needs-open')
-  const options = threadOptions(turn, cwd)
+  const options = threadOptions(turn, cwd, modelProvider, desktop)
   return open(codex, environment(home), async server => {
     if (beforeResume && !await beforeResume(server)) return false
     if (!shared) server.holdForTurn(thread, onTurn)

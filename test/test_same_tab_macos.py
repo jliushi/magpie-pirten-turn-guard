@@ -120,6 +120,23 @@ class MacOSBackendTests(unittest.TestCase):
             finally:
                 tab._ACTIVE_BACKEND = prev
 
+    def test_branch_check_rejects_another_client_or_provider(self):
+        with TemporaryDirectory() as root:
+            file = Path(root) / 'events.jsonl'
+            def state(**override):
+                meta = dict(id='next', source='cli', originator='codex_cli_rs', model_provider='magpie')
+                meta.update(override)
+                records = [('session_meta', meta), ('event_msg', dict(type='task_started', turn_id='t')),
+                           ('turn_context', dict(model=MODEL, turn_id='t')),
+                           ('response_item', dict(type='message', role='user', content=[dict(text=QUESTION)])),
+                           ('event_msg', dict(type='task_complete', turn_id='t'))]
+                file.write_text(''.join(json.dumps(dict(type=k, payload=p)) + '\n' for k, p in records))
+                return tab.branch_state(file, 'next', MODEL, QUESTION)
+            self.assertEqual(state(), 'ready')
+            self.assertEqual(state(source='vscode'), 'stop')
+            self.assertEqual(state(model_provider='openai'), 'stop')
+            self.assertEqual(state(thread_source='subagent'), 'stop')
+
     def test_tmux_backend_read_and_send(self):
         backend = tab.TmuxBackend(42, "/opt/homebrew/bin/tmux", "%3")
         meta = SimpleNamespace(returncode=0, stdout="2\t2\t1\t6\n", stderr="")

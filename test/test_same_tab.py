@@ -2064,6 +2064,15 @@ class ResumeReplay(unittest.TestCase):
             self.assertEqual(self.sent, ['/resume ' + SUCCESSOR, '\r'])
             self.claim.assert_called_once()
 
+    def test_shared_terminal_routes_a_draft_through_the_recovery_marker(self):
+        with patch.object(tab, 'carry_draft', return_value=0) as carry:
+            self.assertEqual(self.replay_shared(draft=True), 0)
+        carry.assert_called_once()
+        pid, locks, model, successor, _, source = carry.call_args.args
+        self.assertEqual((pid, model, successor), (42, MODEL, SUCCESSOR))
+        self.assertEqual(carry.call_args.kwargs['cut_file'], locks.parent / 'pirten-handoff' / source / 'draft.cut')
+        self.assertEqual(self.sent, [])
+
     def test_shared_terminal_rejects_ambiguous_changed_and_occupied_tabs(self):
         for case in [{'duplicate': True}, {'other': True}, {'pinned': 51}, {'missing': True},
                      {'explicit': True, 'wrong_cwd': True},

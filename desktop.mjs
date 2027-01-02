@@ -6,12 +6,12 @@ import {lstat,readFile,readdir,realpath,writeFile} from 'node:fs/promises'
 import {createInterface} from 'node:readline'
 import path from 'node:path'
 import {promisify} from 'node:util'
+import {createOrca} from './orca.mjs'
 import {lookupThread} from './belay-sync.mjs'
-import {branchPrompt,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
-import {handoffStarted,successorFor,withServer,withdrawHandoff} from './successor.mjs'
+import {branchPrompt,desktopOrigins,findRollout,handoffError,handoffFolder,sessionId,sourceSnapshot,surfaceFile} from './handoff.mjs'
+import {handoffStarted,resumeThread,successorFor,withServer,withdrawHandoff} from './successor.mjs'
 
 const run=promisify(execFile)
-const origins=new Set(['Codex Desktop','codex_work_desktop','pirten_guard'])
 export function macCodex(exists=existsSync) {
   for (const app of ['/Applications/ChatGPT.app','/Applications/Codex.app']) {
     for (const bin of ['codex-cli/CodexCLI.app/Contents/MacOS/codex','codex']) {
@@ -42,7 +42,8 @@ async function sameLocation(a,b) {
 async function identity(thread,id,cwd,proof) {
   return thread?.id===id && await sameLocation(thread.cwd,cwd) && thread.source==='vscode' &&
     (!thread.threadSource || thread.threadSource==='user') && !thread.parentThreadId && !thread.attachedToThreadId &&
-    origins.has(thread.originator) && thread.originator===proof.originator && thread.model===proof.model &&
+    (desktopOrigins.has(thread.originator) || thread.originator==='orca_desktop' && proof.orcaSource && proof.orcaReader) &&
+    thread.originator===proof.originator && thread.model===proof.model &&
     thread.modelProvider===proof.modelProvider && (proof.kind==='xingchi' || ['openai','magpie'].includes(proof.modelProvider))
 }
 
@@ -63,7 +64,7 @@ async function stillRunning(home,reader,turn) {
 }
 
 export {createDesktop as createMacDesktop}
-export function createDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause,
+export function createDesktop(home,{codex=macCodex(),server=withServer,open=openMacThread,lookup=lookupThread,pause,orcaClient=createOrca(home),
     locked=id=>existsSync(path.join(home,'thread-writer-locks',id+'.lock'))}={}) {
   const env={...process.env,CODEX_HOME:home}
   for (const key of ['CODEX_INTERNAL_ORIGINATOR_OVERRIDE','CODEX_THREAD_ID','CODEX_SESSION_ID']) delete env[key]
@@ -93,48 +94,135 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
     if (next.started) return 'already-continued'
     if (source===reader || !sessionId.test(reader)) return 'desktop-invalid-target'
     // 重载后只允许打开已经准备好的同一份交接，核对顺序和每条消息的客户端编号。
-    const ready=await use(async rpc=>{
+    const ready=async rpc=>{
       const current=await check(rpc)
       if (!current || current.projectId!==original.projectId) return false
       const {thread}=await rpc.call('thread/read',{threadId:reader})
       if (!await identity(thread,reader,cwd,{...proof,originator:'pirten_guard'}) ||
           (thread.projectId??null)!==(original.projectId??null) || thread.status?.type==='active') return false
       const queue=await rpc.call('thread/queue/list',{threadId:reader})
+      if ((await rpc.call('thread/goal/get',{threadId:reader})).goal!==null) return false
       const expected=[['pirten-'+source,prompt]]
       if (options.askBranch) expected.unshift(['pirten-branch-'+source,branchPrompt])
       return !queue.nextCursor && queue.data?.length===expected.length && expected.every(([key,text],i)=>{
         const item=queue.data[i]
-        const images = key === 'pirten-' + source ? turn.attachments || [] : []
-        return item.clientUserMessageId === key && item.input?.length === 1 + images.length &&
-          item.input[0].type === 'text' && item.input[0].text === text &&
-          images.every((image, index) => item.input[index + 1].type === 'image' && item.input[index + 1].url === image.url)
+        const pictures=key==='pirten-'+source ? turn.attachments || [] : []
+        return item.clientUserMessageId===key && item.input?.length===1+pictures.length &&
+          item.input[0].type==='text' && item.input[0].text===text && pictures.every(({url,detail},n)=>{
+            const image=item.input[n+1]
+            return image.type==='image' && image.url===url && (image.detail??null)===(detail??null)
+          })
       })
-    })
-    if (!ready) {
+    }
+    if (!await use(ready)) {
       if (!next.confirming) await next.cancel()
       return next.confirming ? 'desktop-unconfirmed' : 'desktop-queue-changed'
     }
-    const status = await launch(home,brief,reader,{current:options.current,active:options.active,opened:()=>locked(reader),claim(){
+    const status = await launch(home,brief,reader,{current:options.current,active:options.active,
+      backgroundOnly:options.deliveryMode==='background',opened:()=>locked(reader),claim(){
       if (!options.claimTab()) return false
       options.onHandoff(reader,undefined,proof)
       return true
-    }},id=>open(id,codex),pause)
+    }},async id=>{
+      // 打开链接没有回执。即使系统拒绝打开，也先等同一线程的实际消费记录。
+      try { await open(id,codex) } catch { /* 下次核实后再尝试 */ }
+    },pause)
     if (status==='session-changed') await next.cancel()
-    return status
+    if (status!=='desktop-not-opened') return status
+    if (await handoffStarted(home,reader,source)) return 'desktop'
+    if (turn.approval_policy!=='never' || locked(reader) || !await options.current()) return 'needs-open'
+    // 只消费原队列。已取走一条、有人打开过、等待审批或有新活动时均不接管。
+    const empty=async rpc=>{
+      if (!await ready(rpc)) return false
+      const history=await rpc.call('thread/turns/list',{threadId:reader,limit:1,itemsView:'notLoaded'})
+      return history.data?.length===0 && !history.nextCursor && !locked(reader) && await options.current()
+    }
+    if (!await use(empty)) return 'needs-open'
+    const run=await options.background?.(reader)
+    if (!run) return 'needs-open'
+    try {
+      const started=await next.activate(false,{onTurn:run.onTurn,check:empty})
+      if (started) return 'resumed-background'
+    } catch (error) {
+      if (error.message==='app-server-profile') return 'app-server-profile'
+      return 'resume-unconfirmed'
+    }
+    return 'needs-open'
+  }
+
+  // 复用接手线程时再次核对两端，绝不在读取状态时隐式加载待处理的消息。
+  async function reuse(result,file,reader,action) {
+    const {turn,brief:{source,cwd},modelProvider,originator}=result
+    const proof={sourceFile:file,kind:action.kind,modelProvider,originator,model:turn.model}
+    if (!codex || !sessionId.test(reader) || reader===source) return false
+    const link=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
+    if (link.source!==source || link.surface!=='desktop') return false
+    const checked=await use(async rpc=>{
+      const prior=await inspect(rpc,source,cwd,proof,turn.turn_id)
+      if (!prior) return false
+      const {thread}=await rpc.call('thread/read',{threadId:reader,includeTurns:false})
+      if (!await identity(thread,reader,cwd,{...proof,originator:'pirten_guard'}) ||
+          (prior.projectId??null)!==(thread.projectId??null) || thread.status?.type==='active' ||
+          (await rpc.call('thread/goal/get',{threadId:reader})).goal!==null) return false
+      const queue=await rpc.call('thread/queue/list',{threadId:reader,limit:1})
+      if (queue.nextCursor || queue.data?.length!==0) return false
+      const last=(await rpc.call('thread/turns/list',{threadId:reader,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
+      if (!last || last.id!==action.last || !await action.current()) return false
+      if (action.forward) {
+        if (last.status!=='completed') return false
+        await rpc.call('thread/queue/add',{threadId:reader,clientUserMessageId:action.clientId,input:action.input})
+        return thread
+      }
+      if (!locked(reader) && last.status==='interrupted' && turn.approval_policy==='never') return thread
+    })
+    if (!checked) return false
+    const desktop={modelProvider,projectId:checked.projectId}
+    if (action.forward) {
+      if (locked(reader)) return true
+      if (!action.backgroundOnly) await open(reader,codex).catch(()=>{})
+      else if (turn.approval_policy==='never') {
+        // 仅后台时只唤醒刚刚排入的补充消息。消费状态不明时保留原队列，不重发。
+        const beforeResume=async rpc=>{
+          const params={threadId:reader}
+          const queue=await rpc.call('thread/queue/list',{...params,limit:1})
+          if (queue.nextCursor || queue.data?.length!==1 || queue.data[0].clientUserMessageId!==action.clientId) return false
+          const last=(await rpc.call('thread/turns/list',{...params,limit:1,sortDirection:'desc',itemsView:'notLoaded'})).data?.[0]
+          return last?.id===action.last && last.status==='completed' && (await rpc.call('thread/goal/get',params)).goal===null &&
+            !locked(reader) && await action.current()
+        }
+        try {
+          const resumed=await resumeThread(codex,home,{turn,cwd,thread:reader,desktop,beforeResume},false,
+            (_cmd,_env,work)=>use(work))
+          if (!resumed) return 'needs-open'
+        } catch (error) {
+          return error.message==='app-server-profile'?'app-server-profile':'resume-unconfirmed'
+        }
+      } else return 'needs-open'
+      return true
+    }
+    if (locked(reader) || !await action.current()) return false
+    return resumeThread(codex,home,{turn,cwd,thread:reader,input:action.input,desktop,
+      clientId:action.clientId,onTurn:action.onTurn},false,(_cmd,_env,work)=>use(work))
   }
 
   async function archive(ticket,active) {
     const {source,reader,readerTurn,cwd,sourceTurn,desktop}=ticket
     const skip='desktop-archive-skipped'
+    const orca=desktop?.originator==='orca_desktop'
     let sent=false
     try {
       if (!codex || !active() || !ticket.archive || ticket.belay || ticket.goal || !sessionId.test(source) ||
           !sessionId.test(reader) || source===reader || !readerTurn || !sourceTurn || !desktop) return skip
       const receipt=JSON.parse(await readFile(path.join(handoffFolder(home,source,ticket.key),'launch.lock'),'utf8'))
-      const meta=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
-      if (receipt.reader!==reader || receipt.digest!==desktop.briefDigest || meta.surface!=='desktop' || meta.source!==source) return skip
-      if (ticket.key && (meta.key!==ticket.key || receipt.readerTurn!==readerTurn ||
-          receipt.promptDigest!==ticket.promptDigest)) return skip
+      if (receipt.reader!==reader || receipt.digest!==desktop.briefDigest) return skip
+      if (orca) {
+        if (ticket.key || receipt.surface!=='orca' || receipt.readerTurn!==readerTurn || !await orcaClient.confirm(ticket)) return skip
+      } else {
+        const meta=JSON.parse(await readFile(surfaceFile(home,reader),'utf8'))
+        if (meta.surface!=='desktop' || meta.source!==source) return skip
+        if (ticket.key && (meta.key!==ticket.key || receipt.readerTurn!==readerTurn ||
+            receipt.promptDigest!==ticket.promptDigest)) return skip
+      }
       const snapshot=await sourceSnapshot(home,ticket,active,true)
       if (!snapshot) return skip
       const {file,info}=snapshot
@@ -151,7 +239,7 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
       if (!await unchanged()) return skip
       return await use(async rpc=>{
         const next=(await rpc.call('thread/read',{threadId:reader})).thread
-        if (!await identity(next,reader,cwd,{...desktop,originator:'pirten_guard'})) return skip
+        if (!await identity(next,reader,cwd,orca?desktop:{...desktop,originator:'pirten_guard'})) return skip
         // Windows delivers the prompt as the first turn. The user can continue
         // working in the successor while the old window still holds the lock.
         const received=(await rpc.call('thread/turns/list',{threadId:reader,limit:1,
@@ -164,11 +252,12 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
         if (row?.id!==source || !await sameLocation(row.cwd,cwd) || !await sameLocation(row.rollout_path,file) || row.originator!==desktop.originator ||
             row.source!=='vscode' || (row.thread_source && row.thread_source!=='user') || row.archived!==0 ||
             row.is_pinned!==0 || row.thread_section_id || !await unchanged() || await locked(source)) return skip
+        if (orca && !await orcaClient.confirm(ticket)) return skip
         if (ticket.claimArchive && !await ticket.claimArchive()) return skip
         if (!await unchanged() || await locked(source) || !active()) return skip
         sent=true
         await rpc.call('thread/archive',{threadId:source})
-        return (await lookup(home,source))?.archived===1?'desktop-archived':'desktop-archive-unconfirmed'
+        return (await lookup(home,source))?.archived===1?(orca?'orca-archived':'desktop-archived'):'desktop-archive-unconfirmed'
       })
     } catch {return sent?'desktop-archive-unconfirmed':skip}
   }
@@ -198,5 +287,5 @@ export function createDesktop(home,{codex=macCodex(),server=withServer,open=open
       }
     }
   }
-  return {start,archive,withdraw}
+  return {start,archive,withdraw,reuse}
 }

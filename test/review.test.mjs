@@ -45,6 +45,23 @@ async function repo(t) {
   return home
 }
 
+test('Windows review counts a desktop openai child only with matched Magpie responses', async () => {
+  const history = structuredClone(events)
+  const meta = history[0].payload
+  Object.assign(meta, {model_provider:'openai', originator:'codex_work_desktop'})
+  const map = new Map()
+  const ep = '/backend-api/codex/responses → /v1/responses'
+  indexResponse(map, {...usage(1), ep})
+  assert.equal(await summarize(history, id, map), undefined)
+  indexResponse(map, {...usage(2), ep})
+  const target = await summarize(history, id, map)
+  assert.equal(target?.modelProvider, 'openai')
+  assert.equal(target.provider, 'pirten')
+  assert.equal(target.replies, 2)
+  meta.originator = 'codex-tui'
+  assert.equal(await summarize(history, id, map), undefined)
+})
+
 test('native review counts only correlated responses and a complete tool round trip', async () => {
   const record = {}
   const map = index()
@@ -164,7 +181,7 @@ test('a native review requires an idle writable thread and restores only that co
   assert.deepEqual(restored, {threadId:id, ...target.permissions})
 })
 
-for (const [upstream, cap] of [['gpt-6.3-astra',130], ['Gemini-3-pro',100], ['other-model',100], [undefined,100]])
+for (const upstream of ['gpt-6.3-astra', 'Gemini-3-pro', 'other-model', undefined])
 test('after two child turns the tool-only shortfall reserves ten replies for ' + (upstream || 'an unknown route'), async t => {
   const home = await repo(t)
   const pathRoot = path.join(home, 'sessions')
@@ -172,10 +189,10 @@ test('after two child turns the tool-only shortfall reserves ten replies for ' +
   const file = path.join(pathRoot, 'rollout-test-' + id + '.jsonl')
   const log = path.join(home, 'usage.jsonl')
   await writeFile(path.join(home, 'state_5.sqlite'), '')
-  await writeFile(log, lines(Array.from({length:cap}, (_,i) => ({...usage(i+1),model:upstream,up_parts:{}}))))
+  await writeFile(log, lines(Array.from({length:100}, (_,i) => ({...usage(i+1),model:upstream,up_parts:{}}))))
   const lookup = async () => [{id, rollout_path:file, updated_at_ms:time, thread_source:'subagent', source:JSON.stringify(source)}]
   for (const [count, status] of [
-    [cap-10,'due'],[cap-9,'near-limit'],[cap-1,'near-limit'],[cap,'limit']
+    [90,'due'],[91,'near-limit'],[99,'near-limit'],[100,'limit']
   ]) {
     const first = JSON.parse(JSON.stringify(events).replaceAll(turn,uuid(7)))
     await writeFile(file, lines([...first, ...events.slice(1,4), ...Array.from({length:count-2}, (_,i) => token(i+3)), events.at(-1)]))
@@ -208,6 +225,36 @@ test('one child turn with follow-ups is one question even after 130 matched succ
   const invalid = new Map()
   indexResponse(invalid,{...usage(1),upstream_status:400})
   assert.equal(invalid.size,0)
+})
+
+for (const cap of [100, 140])
+test(`a confirmed ${cap}-call rejection stops idle reviews only on the affected provider and root`, async t => {
+  const home = await repo(t), folder = path.join(home, 'sessions')
+  await mkdir(folder)
+  const file = path.join(folder, 'rollout-test-' + id + '.jsonl'), log = path.join(home, 'usage.jsonl')
+  await writeFile(path.join(home, 'state_5.sqlite'), '')
+  await writeFile(file, lines(events))
+  await utimes(file, new Date(time), new Date(time))
+  const rejection = {...usage(3), response_id: undefined, status: 400, upstream_status: 400,
+    err: `pirten: 本会话累计调用已达 ${cap} 次上限，跨日不清零，重发也可能计次。请新开会话继续。`}
+  const rows = [usage(1), usage(2), {...rejection, provider: 'other'}, {...rejection, session: uuid(8)},
+    {...rejection, upstream_status: undefined}, {...rejection, err_type: 'agent_canceled'},
+    {...rejection, err: '当前会话已达 100 轮上限'}, {...rejection, err: '输入上下文已达 250K 上限'}]
+  const lookup = async () => [{id, rollout_path: file, updated_at_ms: time, thread_source: 'subagent', source: JSON.stringify(source)}]
+  let calls = 0, clock = time + 30000
+  const send = async () => { calls++; return 'owner-busy' }
+  const scan = reviewScanner(home, log, {lookup, send, now: () => clock})
+  const check = () => scan({reviewSince: 1, reviewRepo: home, providers: ['pirten']}, [['offline']], () => true)
+  await writeFile(log, lines(rows))
+  await check()
+  assert.equal(calls, 1)
+  clock += 30000
+  await writeFile(log, lines([...rows, rejection]))
+  await check()
+  const data = JSON.parse(await readFile(path.join(home, 'pirten-handoff', 'subagents.json'), 'utf8'))
+  assert.equal(data.threads[id].review, 'session-limit')
+  assert.equal(data.threads[id].byProvider.pirten.replies, 2)
+  assert.equal(calls, 1)
 })
 
 test('headless child retries the same thread at 30s until two turns and 15 successes, independently of its parent', async t => {

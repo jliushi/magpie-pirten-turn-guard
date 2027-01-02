@@ -2,17 +2,32 @@ import { createReadStream, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { lstat, open as openFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
-import path from 'node:path'
-import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { isDeepStrictEqual } from 'node:util'
+import path from 'node:path'
 import * as zlib from 'node:zlib'
 import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
 import { nativeStatus, xingchiAlias, xingchiFailure } from './xingchi.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
+// 用量面板独立估算。接续只核对上游拦截和对应的失败轮次。
+const geminiLimits = Object.freeze({roundLimit: 140, callLimit: 140, contextLimit: 1_000_000})
+const standardLimits = Object.freeze({roundLimit: 100, callLimit: 100, contextLimit: 250_000})
+export function pirtenLimits(model) {
+  if (/(?:^|\/)gemini(?:[\d._-]|$)/i.test(model)) return geminiLimits
+  return standardLimits
+}
+
+export function usageLevel({rounds, calls = 0, peak, roundLimit, callLimit, contextLimit}) {
+  const ratio = Math.max(rounds / roundLimit, calls / callLimit, peak / contextLimit)
+  if (ratio >= 1) return 'limit'
+  return ratio >= 0.85 ? 'warning' : 'normal'
+}
+
 // Mac 客户端和终端还要核对新会话或交接提醒。仅有轮数、预警、重试提示均不足以切换。
-// GPT 130 轮、140 次调用。保留此前的上限以兼容旧记录和实验回调。
-const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(?:95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130)\s*轮)\s*上限/
+// 保留旧上限以识别历史记录。只有明确的累计调用上限才适用于同会话的其他线程。
+const sessionLimit = /(?:(?:累计调用(?:次数)?\s*(?:已达到?|达到)?|当前会话已达到?)\s*(95|100|140)\s*次(?:调用)?|(?:本|当前|单)会话\s*(?:助手轮数)?\s*(?:已达到?|达到)?\s*(?:80|100|130)\s*轮)\s*上限/
+export const sharedCallLimit = text => ['100', '140'].includes(sessionLimit.exec(text || '')?.[1])
 const handoffAdvice = /(?:请|建议|可(?:以)?)\s*(?:直接)?(?:(?:整理|生成|保存|完成|使用)?交接(?:摘要|文档|模板)?(?:后|并)?[，,、]?\s*)?(?:新开|新建|在新|到新|开启新)(?:一个)?(?:会话|对话)(?:中|里)?(?:继续|接续|续接)/
 const callLimitError = new RegExp(sessionLimit.source +
   /[，,。.]\s*(?:跨日不清零[，,]\s*重发也可能计次[。.]\s*)?/.source + handoffAdvice.source)
@@ -31,6 +46,12 @@ const seconds = 1000
 // background calls stay out.
 export const agentKinds = new Set(['collab_spawn', 'review', 'compact'])
 
+// Magpie records the incoming endpoint first, before any upstream rewrite.
+export function isResponsesEndpoint(ep) {
+  const endpoint = typeof ep === 'string' && ep.split(' → ', 1)[0]
+  return endpoint === '/v1/responses' || endpoint === '/backend-api/codex/responses'
+}
+
 export function isLocalCodexUsage(row, target, desktop = false) {
   if (target?.includeGuard) desktop=true
   const prepared = desktop && (target==='codexhost' || target?.includeGuard) && row?.agent==='pirten_guard'
@@ -44,18 +65,26 @@ export function isCli(meta, id, provider = 'magpie') {
     meta.model_provider === provider && (!meta.thread_source || meta.thread_source === 'user')
 }
 
+// Desktop can route its built-in OpenAI provider through Magpie. The actual
+// supplier still comes from the matching local usage record.
+export const desktopOrigins = new Set(['Codex Desktop', 'codex_work_desktop', 'pirten_guard'])
+export function supportedModelProvider(meta) {
+  return meta?.model_provider === 'magpie' ||
+    (meta?.model_provider === 'openai' && desktopOrigins.has(meta.originator))
+}
+
 // The window a thread belongs to. 'successor' marks a thread this plugin
 // prepared; its recorded surface says which window opens it.
 export function sessionSurface(meta, id, mac = false, directProvider) {
-  const provider = directProvider || 'magpie'
-  if (meta?.id !== id || (meta.model_provider !== provider && !(!directProvider && mac && meta.model_provider === 'openai' && meta.source === 'vscode')) ||
-      (meta.thread_source && meta.thread_source !== 'user')) return
-  if (isCli(meta, id, provider)) return 'cli'
+  if (meta?.id !== id || (meta.thread_source && meta.thread_source !== 'user')) return
+  if (!directProvider && mac && meta.source === 'vscode' && meta.originator === 'orca_desktop' && !meta.forked_from_id &&
+      ['openai', 'magpie'].includes(meta.model_provider)) return 'orca'
+  if (directProvider ? meta.model_provider !== directProvider : !supportedModelProvider(meta)) return
+  if (isCli(meta, id, directProvider)) return 'cli'
   if (meta.source === 'exec' && meta.originator === 'codex_exec') return 'exec'
   if (meta.source !== 'vscode') return
   if (!mac && meta.originator === 'codex-tui') return 'shared'
-  if (meta.originator === 'Codex Desktop' || meta.originator === 'codex_work_desktop') return 'desktop'
-  if (meta.originator === 'pirten_guard') return 'successor'
+  if (desktopOrigins.has(meta.originator)) return meta.originator === 'pirten_guard' ? 'successor' : 'desktop'
 }
 
 export const archiveDirectory = home => path.join(home, 'pirten-handoff', 'windows-archives')
@@ -72,6 +101,7 @@ export async function threadSurface(home, meta, id, mac = false, directProvider)
       const saved = JSON.parse(await readFile(surfaceFile(home, thread), 'utf8'))
       if (directProvider && (saved.directProvider !== directProvider || !sessionId.test(saved.source) || saved.source === thread)) return
       if (mac && (!sessionId.test(saved.source) || saved.source === thread)) return
+      if (!mac && meta.model_provider === 'openai' && saved.surface !== 'desktop') return
       if (['cli', 'shared', 'desktop', 'exec'].includes(saved.surface)) return saved.surface
       return
     } catch (error) {
@@ -91,6 +121,7 @@ async function threadMeta(home, id) {
 }
 
 function matchesSession(meta, id, target) {
+  if (target === 'cli') return isCli(meta, id)
   if (target !== 'codexhost' && target !== 'belay') return !!sessionSurface(meta, id)
   const originator = target === 'belay' ? 'belay' : 'codexhost_identity_reader'
   return meta?.id === id && meta.source === 'vscode' && meta.originator === originator &&
@@ -132,7 +163,7 @@ export function nativeGatewayLimit(error, model, provider) {
 // Match the supplier that served the request and keep the model Codex asked for.
 function upstreamCandidate(row, now, provider, includeGuard = false, unread = false) {
   if (!provider || (row?.kind && row.kind !== 'compact') || row?.err_type === 'agent_canceled' || !isLocalCodexUsage(row, {includeGuard}) || row.provider !== provider ||
-      row.status !== 400 || row.upstream_status !== 400 || (row.ep || '').split(' → ')[0] !== '/v1/responses') return
+      row.status !== 400 || row.upstream_status !== 400 || !isResponsesEndpoint(row.ep)) return
   const model = row.req || (row.model && provider + '/' + row.model)
   if (!isModelRoute(model)) return
   const startedAt = Date.parse(row.t)
@@ -163,8 +194,7 @@ export function candidate(row, now, provider, target, desktop = false, options =
   const compact = mac && row.kind === 'compact' &&
     typeof row.err === 'string' && compactRefusal.test(row.err)
   if (row.kind && !compact && !(extended && row.kind==='compact')) return
-  const endpoint = typeof row.ep === 'string' ? row.ep.split(' → ')[0] : ''
-  if (endpoint !== '/v1/responses' && !(mac && endpoint === '/backend-api/codex/responses')) return
+  if (!isResponsesEndpoint(row.ep)) return
   const model = row.req || (row.model && provider + '/' + row.model)
   const bare = desktop && target==='codexhost' && typeof row.req==='string' && /^[\w.-]+$/.test(row.req)
   if (!isModelRoute(model) && !bare) return
@@ -216,13 +246,13 @@ export async function findRollout(home, id, target) {
       const at = stem.lastIndexOf('-' + id + '_')
       const suffix = at < 0 ? '' : stem.slice(at + id.length + 2)
       // UUIDv7 branch ids sort by the time they were made.
-      if (sessionId.test(suffix) && suffix > newest) {
+      if (target !== 'codexhost' && sessionId.test(suffix) && suffix > newest) {
         newest = suffix
         branch = path.join(folder, name)
       }
     }
   }
-  return target === 'codexhost' ? original : branch || original
+  return branch || original
 }
 
 // The file behind a history reference: a thread id names that thread's original
@@ -367,10 +397,34 @@ function messageText(item) {
 
 // Codex supplies fresh project instructions and environment for the new thread.
 // Filter individual parts so a real request in the same record survives.
-// Also this plugin's own note after restarting a cut-off background turn.
 const context = /^(?:# AGENTS\.md instructions(?: for |\s*<INSTRUCTIONS>)|<environment_context>|<turn_aborted>|<subagent_notification>|<external_browser_tabs|<in-app-browser-context\b|<codex_internal_context\b|【Pirten 接续恢复】)/
 export function userText(item) {
   return messageText({ content: item.content.filter(part => !context.test(part.text?.trimStart() || '')) })
+}
+
+// CodexHost 在新角色首条输入的前面注入角色和客户端说明。只移除完整的前缀块。
+function hostInput(text) {
+  while (text.startsWith('<codexhost_')) {
+    const tag=text.match(/^<(codexhost_role|codexhost_skills|codexhost_browser|codexhost_ui)(?: [^>]*)?>/)?.[1]
+    if (!tag) break
+    const close='</'+tag+'>',end=text.indexOf(close)
+    if (end<0) break
+    text=text.slice(end+close.length).trimStart()
+  }
+  return text
+}
+
+// 只取 Host 封装的消息序号。群名、角色和绑定关系还要用本机 Host 核实。
+export function groupWake(text) {
+  text=hostInput(text)
+  if (!text.includes('<codexhost_group ')) return
+  const header = text.match(/^\s*<codexhost_group room="([^"]*)" you="([^"]*)">/)
+  const block = text.match(/<messages>\s*([\s\S]*?)<\/messages>\s*<\/codexhost_group>\s*$/)
+  if (!header || !block || text.includes('private="true"') || text.includes('sender_type="system"') ||
+      text.includes('omitted; run') || text.includes('… [truncated')) return {blocked:true}
+  const seqs = [...block[1].matchAll(/<msg seq="(\d+)" [^>]*>/g)].map(m=>Number(m[1]))
+  if (!seqs.length || seqs.length>500 || seqs.some((n,i)=>!Number.isSafeInteger(n) || n<1 || i && n<=seqs[i-1])) return {blocked:true}
+  return {room:header[1],name:header[2],seqs}
 }
 
 // Pictures travel to the successor as input, capped in number and size.
@@ -494,8 +548,6 @@ async function readerFolder(home, source, reader) {
   }
 }
 
-// `reader` is the thread that received the brief. A fork of it shares that
-// history but can work in another directory, so either directory may match.
 async function previousBrief(home, id, cwds, reader, recorded) {
   if (!sessionId.test(id)) return
   const folder = await readerFolder(home, id, reader)
@@ -520,7 +572,7 @@ async function previousBrief(home, id, cwds, reader, recorded) {
 
 // Never remove the brief just because a tab opened or the prompt was submitted.
 // Wait for both the complete read and a subsequent model response in this thread.
-export async function cleanupReadBrief(home, reader, target, onReceipt) {
+export async function cleanupReadBrief(home, reader, target, onReceipt, orcaWithoutArchive=false) {
   const file = await findRollout(home, reader, target)
   if (!file) return 'waiting'
   let meta, parent, turn, promptTurn, prompt, directLink
@@ -534,12 +586,14 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     const p = record.payload
     if (record.type === 'session_meta') {
       meta = p
-      if (target === 'codexhost' && isCli(meta, reader)) target = 'cli'
+      const surface = await threadSurface(home, meta, reader, !target?.directProvider, target?.directProvider)
+      if (target === 'codexhost' && surface === 'cli') target = 'cli'
+      if (target === 'codexhost' && surface === 'orca' && orcaWithoutArchive) target='orca'
       if (target?.directProvider) {
-        if (meta.originator !== 'pirten_guard' || !await threadSurface(home, meta, reader, false, target.directProvider)) return 'unrelated'
+        if (!surface || meta.originator !== 'pirten_guard') return 'unrelated'
         directLink = JSON.parse(await readFile(surfaceFile(home, reader), 'utf8'))
-      } else if (target === 'desktop') {
-        if (meta.originator !== 'pirten_guard' || await threadSurface(home,meta,reader,true) !== 'desktop') return 'unrelated'
+      } else if (target === 'desktop' || target === 'cli' || target === 'orca') {
+        if (surface !== target || target === 'desktop' && meta.originator !== 'pirten_guard') return 'unrelated'
       } else if (!matchesSession(meta, reader, target)) return 'unrelated'
     }
     if (record.type === 'turn_context') turn = p.turn_id
@@ -559,6 +613,12 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         brief = JSON.parse(body)
         if (!samePath(brief.cwd, meta.cwd)) return 'unrelated'
         fingerprint = digest(body)
+        if (target==='orca') {
+          if (!brief.orca || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn) return 'waiting'
+          if (p?.turn_id!==turn || p.thread_id!==reader) continue
+        }
+        if (brief.groupHandoff && (target!=='codexhost' || prompt!==briefPrompt(brief,saved) || !turn || turn!==promptTurn ||
+            p?.turn_id!==turn || p.thread_id!==reader)) return 'waiting'
         // A desktop archive ticket also binds the exact prompt (including custom
         // templates) to a reply after the complete read, in the receiving turn.
         const sameTurn = turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader
@@ -571,9 +631,10 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
         const confirmed = (!target || directLink) && meta.originator === 'pirten_guard' && sameTurn &&
           !brief.goalHandoff && !brief.pendingQuestions?.length &&
           existsSync(path.join(archiveDirectory(home), reader + '.json'))
-        await writeFile(lock, JSON.stringify({reader, digest: fingerprint,
+        await writeFile(lock, JSON.stringify({reader, digest: fingerprint, ...(brief.groupHandoff && {groupTurn:turn}),
           ...(directLink && {directProvider: directLink.directProvider}),
-          ...((directLink || confirmed) && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()})}))
+          ...((directLink || confirmed) && {readerTurn: turn, promptDigest: digest(prompt), verifiedAt: Date.now()}),
+          ...(target==='orca' && {surface:'orca',readerTurn:turn})}))
         if (!directLink) await unlink(saved)
       } catch (error) {
         if (error.code === 'ENOENT') return 'absent'
@@ -582,7 +643,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
       // Old logs still qualify for cleanup, but only a response in the exact
       // turn that received our prompt is evidence for automatic archival.
       const belay = target === 'belay' && !brief.goalHandoff && !brief.pendingQuestions?.length
-      const desktop = target === 'desktop' && !brief.goalHandoff && !brief.pendingQuestions?.length
+      const desktop = (target === 'desktop' || target === 'orca') && !brief.goalHandoff && !brief.pendingQuestions?.length
       if ((target === 'codexhost' || belay || desktop) && prompt === briefPrompt(brief, saved) &&
           turn && turn === promptTurn && p?.turn_id === turn && p.thread_id === reader) {
         await onReceipt?.({ source: parent, reader, readerTurn: turn, cwd: meta.cwd, sourceBytes: brief.sourceBytes,
@@ -592,7 +653,7 @@ export async function cleanupReadBrief(home, reader, target, onReceipt) {
     }
     if (record.type !== 'response_item') continue
     if (!parent && p.type === 'message' && p.role === 'user') {
-      const text = userText(p)
+      const text = target==='codexhost' ? hostInput(userText(p)) : userText(p)
       if (!text && !p.content.some(part => part.type === 'input_image')) continue
       if (first && text === branchPrompt) {
         first = false
@@ -648,7 +709,7 @@ export async function confirmedGoalTurn(home, ticket, active) {
 // CodexHost reports command sessions independently of a turn's task_complete.
 // Archiving a thread can terminate its processes. Unknown formats must block
 // archival, but never stop the new thread from receiving its brief.
-function commandSessions(text) {
+export function commandSessions(text) {
   const status = text.trim().match(/^<command_sessions>(.*)<\/command_sessions>$/)?.[1]
   if (status === 'none' || /^exited; poll to collect \d+(?: \d+)*$/.test(status)) return new Set()
   const ids = status?.match(/^running (\d+(?: \d+)*)(?: \(in use\))?(?: \| exited; poll to collect \d+(?: \d+)*)?$/)?.[1]
@@ -656,7 +717,7 @@ function commandSessions(text) {
 }
 
 // 命令失败也可以确认进程已退出。状态与退出码矛盾时保留原对话。
-function commandExited(item) {
+export function commandExited(item) {
   return Number.isInteger(item.exit_code) &&
     (item.status === 'completed' ? item.exit_code === 0 : item.status === 'failed' && item.exit_code !== 0)
 }
@@ -680,10 +741,70 @@ function belayLimitNotice(record,agents) {
   } catch { return false }
 }
 
+// Host 在切换思考强度时会重写整份设置。只忽略两个一致且已知的强度值，
+// 模型、权限、工作目录和其他设置都必须与失败时相同。等待记录只保存摘要。
+function hostSettingsKey(settings) {
+  const mode=settings?.collaboration_mode
+  const effort=settings?.reasoning_effort
+  if (mode?.mode!=='default' || !settings.model || mode.settings?.model!==settings.model ||
+      !['minimal','low','medium','high','xhigh','max','persistent'].includes(effort) ||
+      mode.settings.reasoning_effort!==effort) return
+  return digest(JSON.stringify({...settings,reasoning_effort:null,collaboration_mode:{...mode,
+    settings:{...mode.settings,reasoning_effort:null}}}))
+}
+
+function hostEffortOnly(record,source,key) {
+  const p=record.payload
+  return !!key && record.type==='event_msg' && p?.type==='thread_settings_applied' &&
+    p.thread_id===source && hostSettingsKey(p.thread_settings)===key
+}
+
+// 手动补接只能沿用一次成功的分支查询。后续正式消息、回退或换模型均不复用。
+export async function hostBranchTurn(home,reader,cwd,model) {
+  const file=await findRollout(home,reader)
+  if (!file) return
+  const info=await lstat(file)
+  if (!info.isFile() || info.size>4*1024*1024) return
+  let meta,started,turn,asked,done,settings
+  for await (const line of linesOf({file})) {
+    if (!line.trim()) continue
+    const record=JSON.parse(line),p=record.payload
+    if (record.type==='session_meta') {
+      if (meta || !matchesSession(p,reader,'codexhost') || p.cwd!==cwd || p.history_base || p.forked_from_id) return
+      meta=p
+    } else if (!meta) return
+    else if (record.type==='event_msg' && p.type==='thread_settings_applied') {
+      const value=p.thread_settings,key=hostSettingsKey(value)
+      if (!key || done && !settings || p.thread_id!==reader || value.model!==model || value.cwd!==cwd || value.approval_policy!=='never' ||
+          settings && settings!==key) return
+      settings=key
+    } else if (done || record.type==='event_msg' && ['turn_aborted','thread_goal_updated'].includes(p.type)) return
+    else if (record.type==='event_msg' && p.type==='task_started') {
+      if (started || !p.turn_id || p.turn_attribution?.turn_trigger==='goal') return
+      started=p.turn_id
+    } else if (record.type==='turn_context') {
+      if (!started || p.turn_id!==started || p.model!==model || p.cwd!==cwd ||
+          p.sandbox_policy?.type!=='danger-full-access' || p.approval_policy!=='never') return
+      turn=p.turn_id
+    } else if (record.type==='response_item' && p.type==='message' && p.role==='user') {
+      const input=hostInput(userText(p))
+      if (p.content.some(part=>part.type==='input_image')) return
+      if (!input) continue
+      if (!turn || asked || input!==branchPrompt) return
+      asked=true
+    } else if (record.type==='event_msg' && p.type==='task_complete') {
+      if (p.error || !asked || p.turn_id!==turn) return
+      done=true
+    }
+  }
+  if (done) return {turnId:turn,file,size:info.size,mtime:info.mtimeMs}
+}
+
 // 仅在文件变化时检查新增记录。所有命令结束后再核对交接时的原始字节。
-export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDigest, sourceTurn, runningCommands, commandTurns, belayAgents}, info, includePending=false) {
+export async function commandExitState(file, ticket, info, includePending=false) {
+  const {sourceBytes, sourceMtime, sourceDigest, runningCommands, belayAgents, hostSettingsDigest}=ticket
   const {size} = info
-  if (!Array.isArray(runningCommands) || (!runningCommands.length && !belayAgents?.length) ||
+  if (!Array.isArray(runningCommands) || (!runningCommands.length && !belayAgents?.length && !hostSettingsDigest) ||
       !runningCommands.every(id => /^\d+$/.test(id)) || !sourceDigest ||
       !Number.isSafeInteger(sourceBytes) || sourceBytes < 1 || size < sourceBytes) return 'changed'
   const remaining = new Set(runningCommands)
@@ -691,7 +812,7 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
     if (info.mtimeMs !== sourceMtime) return 'changed'
     if (!includePending) return 'waiting'
   } else {
-    const tail = await readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns,belayAgents)
+    const tail = await readExits(file,ticket,size,remaining)
     if (tail!=='complete') return tail
   }
   if (remaining.size && !includePending) return 'waiting'
@@ -705,7 +826,7 @@ export async function commandExitState(file, {sourceBytes, sourceMtime, sourceDi
   return remaining.size ? remaining : 'finished'
 }
 
-async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns,belayAgents) {
+async function readExits(file,{source,sourceBytes,sourceTurn,commandTurns,belayAgents,hostSettingsDigest},size,remaining) {
   const input = createReadStream(file, {start:sourceBytes, end:size-1})
   const lines = createInterface({input, crlfDelay:Infinity})
   let complete = false
@@ -713,7 +834,7 @@ async function readExits(file,sourceBytes,size,remaining,sourceTurn,commandTurns
   for await (const raw of lines) {
     let event
     try { event = JSON.parse(raw) } catch { return complete ? 'changed' : 'waiting' }
-    if (belayLimitNotice(event,belayAgents)) continue
+    if (belayLimitNotice(event,belayAgents) || hostEffortOnly(event,source,hostSettingsDigest)) continue
     const {type,payload:p} = event
     const owner = commandTurns?.[p?.item?.process_id] ?? sourceTurn
     if (type !== 'event_msg' || p?.type !== 'item_completed' || p.turn_id !== owner ||
@@ -730,7 +851,7 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
   if (!file || (proof && file !== proof.sourceFile)) return false
   let info = await lstat(file)
   if (!info.isFile()) return false
-  const lateNotice=ticket.belay && ticket.belayAgents?.length && info.size>sourceBytes
+  const lateNotice=info.size>sourceBytes && (ticket.belay && ticket.belayAgents?.length || !proof && ticket.hostSettingsDigest)
   if (archiving && (ticket.runningCommands?.length || lateNotice)) {
     if (ticket.goal) return false
     let state = await commandExitState(file,ticket,info)
@@ -740,7 +861,7 @@ export async function sourceSnapshot(home, ticket, active, archiving = false, id
       const next = await lstat(file)
       if (!next.isFile() || next.ino !== info.ino || next.dev !== info.dev || next.size < info.size) return false
       if (next.size === info.size && next.mtimeMs === info.mtimeMs) {
-        if (ticket.belay && idleCheck && await idleCheck()) {
+        if (idleCheck && await idleCheck(file,info)) {
           const pending=await commandExitState(file,ticket,info,true)
           if (pending==='changed') return false
           if (pending instanceof Set && active()) return {file,info,pending}
@@ -761,6 +882,7 @@ export async function readHandoff(home, file, request) {
   const direct = request.direct === true
   if (direct && (!request.nativeError || !request.provider || request.provider === 'magpie')) return
   const version = await stat(file)
+  const chain = await historyChain(home, file)
   const mac = request.target === 'codexhost' || request.target === 'belay'
   const archive = !mac && request.archiveOriginal === true
   const hash = mac || archive ? createHash('sha256') : undefined
@@ -770,11 +892,11 @@ export async function readHandoff(home, file, request) {
   // Keep only their call IDs in memory, never the tool arguments or answers.
   const questionTurns = new Map()
   let questionCalls = [], userInTurn = false
+  let group, previousGroup, groupSeen=false, privateGroup=false
   let runningCommands = new Set()
   const commandOwners = new Map()
   let belayAgents = []
   let goalResponse = false
-  const chain = await historyChain(home, file)
   let meta, surface, turn, started, turnStart, end, parent, line = 0, replies = 0
   // Never continue from part of a conversation.
   let unreadable = !chain
@@ -784,7 +906,7 @@ export async function readHandoff(home, file, request) {
   let notices = [], carried = [], answered = false, textOnly = false, newImage = false
   const pictures = new Map()
   let recordMeta, reader
-  let changedFiles, applied, compactContext, advanced = false
+  let changedFiles, applied, compactContext, hostSettingsDigest, advanced = false
   let lastTool, lastCommand, idleReview = false
   // Settings are recorded apart from turn_context. Record order tells which is newer.
   let contextLine, contextAt, contextSettings, appliedLine, appliedAtEnd, failedMode, completedLine
@@ -849,7 +971,7 @@ export async function readHandoff(home, file, request) {
   for (const segment of chain || [{file}]) {
     const own = segment.end === undefined
     let ordinal
-    for await (const raw of linesOf(segment, own ? hash : undefined)) {
+    for await (const raw of linesOf(segment, own && hash)) {
       line++
       if (!raw.trim()) continue
       let record
@@ -860,10 +982,10 @@ export async function readHandoff(home, file, request) {
         continue
       }
       const p = record.payload
-      if (mac && end && belayLimitNotice(record, belayAgents)) continue
       ordinal = record.ordinal ?? ordinal
       // Correlate the gateway error with its own completed turn. A later message
       // belongs to the next turn and must never enter the earlier brief.
+      if (mac && own && end && belayLimitNotice(record,belayAgents)) continue
       if (!mac && end && request.queue !== false && matchesFailure()) {
         const lateExit = record.type === 'event_msg' && p.type === 'item_completed' &&
           p.item?.type === 'CommandExecution' && p.turn_id === started && Number.isInteger(p.item.exit_code)
@@ -878,17 +1000,14 @@ export async function readHandoff(home, file, request) {
         if (!own) continue
         meta = p
         if (direct && /^0\.\d+\./.test(p.cli_version) && Number(p.cli_version.split('.')[1]) < 150) return
-        if (mac && matchesSession(meta, request.id, request.target)) {
-          surface = request.target
-        } else {
-          surface = await threadSurface(home, meta, request.id, mac, direct ? request.provider : undefined)
-          if (mac) {
-            if (request.target !== 'codexhost') return
-            const supported = (surface === 'desktop' && request.desktop) || (surface === 'cli' && request.cli)
-            if (!supported) return
-          }
+        surface = mac ? request.target : await threadSurface(home, meta, request.id, false, direct ? request.provider : undefined)
+        if (mac && !matchesSession(meta,request.id,request.target)) {
+          if (request.target !== 'codexhost') return
+          surface = await threadSurface(home, meta, request.id, true)
+          if (!(surface === 'desktop' && request.desktop || surface === 'cli' && request.cli ||
+              surface === 'orca' && request.orca===true)) return
         }
-        if (!surface || (request.desktopOnly && surface !== 'desktop')) return
+        if (!surface || (request.desktopOnly && surface!=='desktop')) return
         continue
       }
       if (record.type === 'turn_context') {
@@ -902,8 +1021,12 @@ export async function readHandoff(home, file, request) {
         }
         turn = p
       }
+      if (own && end?.payload.error && !groupSeen && !goal.triggered && !goal.updated &&
+          hostEffortOnly(record,request.id,hostSettingsDigest)) continue
       if (record.type === 'event_msg' && p.type === 'thread_settings_applied' && p.thread_id === request.id) {
         applied = p.thread_settings
+        hostSettingsDigest = own && mac && surface==='codexhost' && applied.model===request.model && applied.cwd===meta.cwd
+          ? hostSettingsKey(applied) : undefined
         appliedLine = line
         appliedByMode.set(applied.collaboration_mode?.mode ?? 'default', {line, settings: applied})
         // Codex writes a turn's own settings right after its turn_context.
@@ -917,40 +1040,41 @@ export async function readHandoff(home, file, request) {
       if (parent && record.type === 'token_usage_record') replies++
       if (record.type === 'event_msg') {
         if (p.type === 'task_started') {
+          group = undefined
           // A standalone compact may end before it writes turn_context. It runs
           // with the last one, also after an interrupted turn.
           compactContext = request.compact ? turn : undefined
           started = p.turn_id
-          if (mac || archive) {
-            belayAgents = []
-            questionCalls = []
-            userInTurn = false
-            goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
-            goal.updated = false
-          }
           turnStart = Date.parse(record.timestamp)
+          belayAgents = []
+          questionCalls = []
+          userInTurn = false
+          goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
+          goal.updated = false
           failedMode = applied?.collaboration_mode
           contextAt = undefined
         }
-        if (p.type === 'task_complete' && started && p.turn_id === started) {
+        if (own && p.type === 'task_complete' && started && p.turn_id === started) {
           for (const call of questionCalls) questionTurns.set(call, started)
         }
-        if (p.type === 'thread_goal_updated' && p.threadId === request.id && p.goal?.threadId === request.id) {
+        if (own && p.type === 'thread_goal_updated' && p.threadId === request.id && p.goal?.threadId === request.id) {
           goal.objective = p.goal.objective
           goal.status = p.goal.status
           goal.updated = p.goal.status === 'active' && !!started && !end
         }
-        if (p.type === 'thread_goal_cleared' && p.threadId === request.id) {
+        if (own && p.type === 'thread_goal_cleared' && p.threadId === request.id) {
           delete goal.objective
           delete goal.status
           goal.updated = false
         }
         if (p.type === 'turn_aborted') {
+          previousGroup = undefined
           // The user stopped that turn, so its notice is not carried on.
           notices = notices.filter(notice => notice.turn !== (p.turn_id || started))
           if (!p.turn_id || p.turn_id === started) started = undefined
         }
         if (p.type === 'task_complete') {
+          previousGroup = group?.seqs && matchesMacLimit(p.error?.message) ? group : undefined
           contextAt = undefined
           appliedAtEnd = applied
           if (p.turn_id && p.turn_id === turn?.turn_id) completedLine = line
@@ -962,7 +1086,7 @@ export async function readHandoff(home, file, request) {
           } else if (p.error.message?.includes('只收文本')) textOnly = true
           newImage = false
         }
-        if (request.target==='belay' && started && p.turn_id===started && p.type==='item_completed' &&
+        if (own && request.target==='belay' && started && p.turn_id===started && p.type==='item_completed' &&
             p.item?.type==='CollabAgentToolCall' && p.item.tool==='spawn_agent' && p.item.status==='completed' &&
             p.item.sender_thread_id===request.id && Array.isArray(p.item.receiver_thread_ids)) {
           for (const id of p.item.receiver_thread_ids) {
@@ -997,29 +1121,42 @@ export async function readHandoff(home, file, request) {
       }
       if (record.type === 'token_usage_record' && p.turn_id === started &&
           (goal.triggered || goal.updated)) goalResponse = true
-      if ((!mac || surface === 'desktop' || surface === 'cli') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
+      if ((!mac || surface === 'desktop' || surface === 'cli' || surface === 'orca') && record.type === 'event_msg' && bookkeeping.has(p.type)) continue
       // A process from the failed turn can exit after task_complete. Its
       // late bookkeeping does not replace the native failure we verified.
       if (request.nativeError && end && p.type === 'item_completed' && p.item?.type === 'CommandExecution') continue
       end = record.type === 'event_msg' && p.type === 'task_complete' ? record : undefined
       if (record.type !== 'response_item') continue
-      if ((mac || archive && surface === 'desktop') && p.type === 'message' && p.role === 'developer') {
+      if (own && (mac || archive && surface === 'desktop') && p.type === 'message' && p.role === 'developer') {
         for (const part of p.content || []) {
           if (!part.text?.startsWith('<command_sessions>')) continue
           runningCommands = commandSessions(part.text)
-          if (request.target === 'belay' || surface === 'desktop') {
-            for (const id of commandOwners.keys()) if (!runningCommands.has(id)) commandOwners.delete(id)
-            for (const id of runningCommands) {
-              if (started && /^\d+$/.test(id) && !commandOwners.has(id)) commandOwners.set(id,started)
-            }
+          for (const id of commandOwners.keys()) if (!runningCommands.has(id)) commandOwners.delete(id)
+          for (const id of runningCommands) {
+            if (started && /^\d+$/.test(id) && !commandOwners.has(id)) commandOwners.set(id,started)
           }
         }
       }
       if (parent) collectBriefs(p, parent, recorded)
       if (p.type === 'message' && p.role === 'user') {
-        const text = userText(p)
+        const text = own && surface==='codexhost' ? hostInput(userText(p)) : userText(p)
+        if (own && surface==='codexhost' && text) {
+          const wake=groupWake(text)
+          if (wake) {
+            groupSeen=true
+            if (wake.blocked) privateGroup=true
+            const prior=group || previousGroup
+            if (prior?.seqs && wake.seqs && prior.name===wake.name && prior.room===wake.room) {
+              wake.seqs=[...new Set([...prior.seqs,...wake.seqs])].sort((a,b)=>a-b)
+            }
+            group=wake
+          } else {
+            previousGroup=undefined
+            if (group) group={blocked:true}
+          }
+        }
         if (text) idleReview = idleReviewPrompt.test(text)
-        if ((mac || archive) && (surface === 'desktop' || surface === 'cli') && text.startsWith('<send_user_message_question_reply>')) {
+        if (own && (mac || archive) && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
             for (const answer of replies) {
@@ -1053,12 +1190,12 @@ export async function readHandoff(home, file, request) {
           answered = false
           continue
         }
-        if (mac && text && text !== branchPrompt && !match) userInTurn = true
         if (childNotice.test(text)) {
           notices.push({line, text: clip(text, 16000), images: false, turn: started})
           continue
         }
         const images = p.content.some(part => part.type === 'input_image')
+        if (own && text && text !== branchPrompt && !match) userInTurn = true
         if ((text && !idleReviewPrompt.test(text)) || images) {
           const item = { line, text: clip(text, 16000), images }
           user.push(item)
@@ -1072,8 +1209,8 @@ export async function readHandoff(home, file, request) {
         progress.push({ line, text: clip(messageText(p), 2000) })
       }
       if (['custom_tool_call', 'function_call'].includes(p.type)) {
-        if ((request.target === 'codexhost' || archive && surface === 'desktop') && p.name === 'request_user_input_async') {
-          if (surface === 'desktop' || surface === 'cli') pendingQuestions.add(p.call_id)
+        if (own && (request.target === 'codexhost' || archive && surface === 'desktop') && p.name === 'request_user_input_async') {
+          if (surface === 'desktop' || surface === 'cli' || surface === 'orca') pendingQuestions.add(p.call_id)
           if (typeof p.call_id === 'string' && p.call_id) questionCalls.push(p.call_id)
           if (mac) continue
         }
@@ -1091,35 +1228,37 @@ export async function readHandoff(home, file, request) {
   }
   // The gateway supplies the upstream status. Codex must independently record
   // a failed final turn. The supplier's message may be empty or absent.
+  if (!mac && !matchesFailure()) return
+  if (request.background && meta?.originator !== 'pirten_guard') return
+  if (unreadable) return {status: 'history-unreadable', version, advanced}
+  if (request.background && (!parent || idleReview)) return
+
   const error = end?.payload.error?.message || ''
-  if (mac) {
-    if (unreadable) return
-    if (inherited()) turn = {...latestChoice(), turn_id: started}
-    if (surface === 'cli' && !isModelRoute(turn?.model)) return
-    if (request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
-        !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
-    const expectedError = handoffError(error,request.kind)
-    // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
-    const bareModel = (request.target === 'belay' || surface==='desktop') && /^[\w.-]+$/.test(turn?.model || '') &&
-      request.model === request.provider + '/' + turn.model
-    if (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
-        turn.turn_id !== started || (turn.model !== request.model && !bareModel) ||
-        !expectedError ||
-        !Number.isFinite(Date.parse(end.timestamp)) ||
-        Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds) return
-  } else if (!matchesFailure()) return
   if (request.nativeError && (idleReview || (applied?.model && applied.model !== request.model) ||
       (applied?.model_provider_id && applied.model_provider_id !== meta.model_provider))) return
   if (direct && (!/^[\w.-]+$/.test(turn.model) || unsafeFailure(error) || !path.isAbsolute(turn.cwd || meta.cwd || '') ||
       (turn.cwd && !samePath(turn.cwd, meta.cwd)))) return
-  if (request.background && meta.originator !== 'pirten_guard') return
-  if (unreadable) return {status: 'history-unreadable', version, advanced}
-  if (request.background && (!parent || idleReview)) return
+  const failedTurn = turn
+  const macCli = mac && surface === 'cli'
+  const useLatest = !mac || surface === 'desktop' || macCli
+  if (mac && inherited()) turn = {...latestChoice(), turn_id: started}
+  if (mac && request.kind==='other400' && (!end?.payload.error || !Number.isFinite(request.startedAt) ||
+      !(turnStart<=request.ended) || Date.parse(end.timestamp)<request.startedAt || unsafeFailure(error))) return
+  // Belay 使用本机默认模型时，Magpie 可能只在请求日志里补上供应商前缀。
+  const bareModel = (request.target === 'belay' || surface==='desktop') && /^[\w.-]+$/.test(turn?.model || '') &&
+    request.model === request.provider + '/' + turn.model
+  if (mac && (!meta || !turn || !started || !end || started !== end.payload.turn_id ||
+      turn.turn_id !== started || (turn.model !== request.model && !bareModel) ||
+      !handoffError(error, request.kind) ||
+      !Number.isFinite(Date.parse(end.timestamp)) ||
+      Math.abs(Date.parse(end.timestamp) - request.ended) > 10 * seconds)) return
 
   const cwd = turn.cwd || meta.cwd
   if (mac) {
-    // The external CLI has no flags to carry over a restricted permission profile.
-    if (!path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
+    // CodexHost 和 Belay 只接续完全访问的普通会话。
+    if ((macCli && !isModelRoute(turn.model)) ||
+        (!useLatest && (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never')) ||
+        !path.isAbsolute(cwd) || cwd !== meta.cwd || /[\r\n\0]/.test(cwd)) return
     // A rejected initial branch query or an unread handoff must never spawn a chain.
     if ((!parent && user.length === 1 && user[0].text === branchPrompt) ||
         (parent && !recorded.size && !user.length)) return
@@ -1134,6 +1273,8 @@ export async function readHandoff(home, file, request) {
   const files = changedFiles ?? proposed
   const prior = parent && await previousBrief(home, parent, [cwd, reader?.cwd], reader?.id ?? meta.id, recorded)
   if (parent && (!prior || (direct && prior.directProvider !== request.provider))) return
+  // Don't spin up a succession of new threads if the very first request
+  // under the restored goal also fails, before any progress or user input.
   if (prior?.goalHandoff && goal.triggered && !goalResponse && !user.length) return
   if (prior) {
     user.unshift(...prior.user.filter(item => !context.test(item.text?.trimStart() || '') &&
@@ -1158,7 +1299,7 @@ export async function readHandoff(home, file, request) {
   if (prior && user.some(item => item.images && !pictures.has(item) && !kept.includes(item))) carried = []
   const shown = [...new Map([...carried, ...kept.flatMap(item => pictures.get(item) || [])]
     .map(image => [image.url, image])).values()]
-  const attachments = textOnly ? [] : withinCaps(shown, settings.images)
+  const attachments = textOnly || (mac && surface!=='desktop') ? [] : withinCaps(shown, settings.images)
   const brief = {
     source: meta.id, cwd, parent, stoppedAt: end.timestamp,
     ...(direct && {directProvider: request.provider}),
@@ -1171,16 +1312,30 @@ export async function readHandoff(home, file, request) {
   // The successor keeps the failed turn's collaboration mode. A later switch
   // into plan mode is never carried over.
   const mode = failedMode ?? (applied?.collaboration_mode?.mode === 'plan' ? undefined : applied?.collaboration_mode)
-  turn = {...latestChoice(), ...(inherited() && {turn_id: started}), ...(attachments.length && {attachments})}
+  const chosen = useLatest ? latestChoice() : turn
+  // 不能根据一次重新加载的默认配置，把原会话的受限权限放宽为完全访问。
+  if (mac && useLatest &&
+      (chosen.approval_policy==='never' && failedTurn.approval_policy!=='never' ||
+       chosen.sandbox_policy?.type!==failedTurn.sandbox_policy?.type && chosen.sandbox_policy?.type!=='read-only' &&
+       failedTurn.sandbox_policy?.type!=='danger-full-access')) return
+  if (mac && useLatest && chosen.model !== turn.model &&
+      (chosen.model?.split('/')[0] !== turn.model?.split('/')[0] || !isModelRoute(chosen.model))) return
+  turn = {...chosen, ...(inherited() && {turn_id: started}), ...(attachments.length && {attachments})}
   if (direct) turn.directProvider = request.provider
   // The service tier and active profile are recorded separately from turn_context.
   if (applied) {
     turn.applied = {...applied, model: turn.model, collaboration_mode: mode,
       reasoning_effort: turn.effort === undefined ? applied.reasoning_effort : turn.effort}
   }
+  if (mac && prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
+  if (mac && (useLatest || surface==='orca') && (pendingQuestions.size || brief.pendingQuestions?.length)) return
+  if (macCli && (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
+      !['never', 'on-request'].includes(turn.approval_policy))) return
+  const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   const trigger = request.trigger || limitType(error) || 'other'
   if (!mac) {
-    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger}
+    const result = {brief, turn, version, surface, earlyLimit, advanced, trigger,
+      ...(surface === 'desktop' ? {modelProvider: meta.model_provider, originator: meta.originator} : {})}
     if (archive && surface === 'desktop' && !advanced && !goal.triggered && !goal.updated &&
         !pendingQuestions.size && !prior?.pendingQuestions?.length && [...runningCommands].every(id => /^\d+$/.test(id))) {
       result.archive = {sourceBytes: version.size, sourceMtime: version.mtimeMs, sourceDigest: hash.digest('hex'),
@@ -1190,16 +1345,11 @@ export async function readHandoff(home, file, request) {
     }
     return result
   }
-  if (surface === 'cli') {
-    if (!['read-only', 'workspace-write', 'danger-full-access'].includes(turn.sandbox_policy?.type) ||
-        !['never', 'on-request'].includes(turn.approval_policy)) return
-  } else if (turn.sandbox_policy?.type !== 'danger-full-access' || turn.approval_policy !== 'never') return
-  if (prior?.pendingQuestions?.length) brief.pendingQuestions = prior.pendingQuestions
-  if ((surface === 'desktop' || surface === 'cli') && (pendingQuestions.size || brief.pendingQuestions?.length)) return
-  const earlier = [...commandOwners].filter(([,owner])=>owner!==started)
   if (request.kind==='other400' && (goal.triggered || goal.updated || earlyLimit && !compactRefusal.test(error))) return
   return { brief, turn, version, surface, trigger, goal, runningCommands: [...runningCommands], sourceDigest: hash?.digest('hex'),
-    ...(surface==='desktop' ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
+    ...(hostSettingsDigest && !groupSeen && !goal.triggered && !goal.updated && {hostSettingsDigest}),
+    ...(groupSeen && {group:!privateGroup && matchesMacLimit(error) && group || {blocked:true}}),
+    ...(['desktop','orca'].includes(surface) ? {modelProvider:meta.model_provider,originator:meta.originator} : {}),
     ...(earlier.length ? {commandTurns:Object.fromEntries(earlier)} : {}),
     ...(belayAgents.length ? {belayAgents} : {}),
     questionTurns: userInTurn && !goal.triggered && !goal.updated ? questionTurns : null }
@@ -1229,6 +1379,16 @@ export function configuredPrompt(id, briefFile, template = defaultPrompt, values
 // changes before a Mac client reads the brief. Goal and pending-question
 // handoffs have their own acknowledgement protocol.
 export function briefPrompt(brief, file) {
+  if (brief.orca) {
+    const branch=brief.orca.askBranch ? '请先查询当前 Git 分支。' : ''
+    return configuredPrompt(brief.source,file,branch+'请一次完整读取交接摘要，确保输出未截断。'+(brief.customPrompt || defaultPrompt),
+      {cwd:brief.cwd,branch:brief.gitBranch,...brief.variables})
+  }
+  if (brief.groupHandoff) return configuredPrompt(brief.source,file,
+    '请用 UTF-8 一次完整读取「{brief}」，确保没有截断。本轮只读摘要并简短确认，不要执行任务、修改文件、发群消息或调用其他角色。' +
+    '等待下一轮原生群聊消息后再继续。先看所有新消息，优先遵守最新的暂停、取消、变更及权限要求。' +
+    '只处理分配给自己的未完成工作，按群消息序号去重。先核对工作区、Git 提交与远端状态，已完成的步骤不要重复。' +
+    '无法确认发送、提交、推送或部署结果时暂停并请用户确认。不要向群里披露私有内容。')
   if (brief.customPrompt && !brief.goalHandoff && !brief.pendingQuestions?.length) {
     return configuredPrompt(brief.source, file, brief.customPrompt, {
       cwd: brief.cwd, branch: brief.gitBranch, ...brief.variables

@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import idle_review as review
 
 home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").resolve()
-file = Path.home() / ".config" / "magpie" / "usage.jsonl"
+file = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "magpie" / "usage.jsonl"
 rows, guard = [], []
 for source in [*sorted((file.parent / "usage-archive").glob("*.jsonl*")), file]:
     for row in review.gateway_rows(source):

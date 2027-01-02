@@ -1,0 +1,17 @@
+{
+  "manifestVersion": 2,
+  "id": "pirten-follow-handoff",
+  "name": {
+    "en": "Pirten Handoff Navigation",
+    "zh-CN": "Pirten 接续跳转"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "Follow a confirmed local CodexHost handoff while viewing the previous thread.",
+    "zh-CN": "正在查看原对话时，跟随本机 Pirten 守护的接续通知，切换到新对话。"
+  },
+  "web": {
+    "apiVersion": 1,
+    "entry": "follow.mjs"
+  }
+}

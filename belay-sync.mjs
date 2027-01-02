@@ -82,8 +82,15 @@ export function createBelaySync(home,active,{log=path.join(os.homedir(),'.belay/
   async function readLog(now) {
     const handle=await open(log,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK)
     try {
-      const info=await handle.stat()
-      if (!info.isFile() || info.uid!==process.getuid() || info.mode & 0o022) return
+      let info=await handle.stat()
+      if (!info.isFile() || info.uid!==process.getuid()) return
+      // 只收紧当前用户独有的日志，避免连带改动其他路径指向的文件。
+      if (info.mode & 0o022) {
+        if (info.nlink!==1) return
+        await handle.chmod(0o600)
+        info=await handle.stat()
+        if (info.uid!==process.getuid() || info.mode & 0o022) return
+      }
       if (inode!==info.ino || offset>info.size || info.size-offset>1024*1024) {
         inode=info.ino;offset=info.size;fragment='';refreshAt=0
       }

@@ -1,3 +1,5 @@
+import {createOrca} from './orca.mjs'
+import {stoppedHostBranch} from './codexhost.mjs'
 // The settings page can select a failure, never supply a prompt, path or thread ID.
 import {existsSync} from 'node:fs'
 import {mkdir,readFile,writeFile} from 'node:fs/promises'
@@ -7,7 +9,7 @@ import {isStopped} from './stop.mjs'
 import {manualFailures} from './usage.mjs'
 import {inScope} from './config.mjs'
 
-export async function manualCandidates(home,usage,settings,now=Date.now()) {
+export async function manualCandidates(home,usage,settings,now=Date.now(),runHost) {
   if (!settings.enabled || !settings.providers.size ||
       settings.stopOnRejection!==false && await isStopped(home,settings.resumeAfterStop)) return []
   const choices=[]
@@ -15,18 +17,24 @@ export async function manualCandidates(home,usage,settings,now=Date.now()) {
     const {id,ended,provider,target}=request
     if (ended>now || request.child) continue
     const folder=path.join(home,'pirten-handoff',id)
-    if (['launch.lock','successor.json','brief.json'].some(name=>existsSync(path.join(folder,name)))) continue
+    const locked=existsSync(path.join(folder,'launch.lock'))
+    if (existsSync(path.join(folder,'successor.json')) || locked!==existsSync(path.join(folder,'brief.json')) ||
+        locked && (target!=='codexhost' || !settings.askBranch || existsSync(path.join(folder,'branch-dispatch.claim')))) continue
     try {
-      const file=await findRollout(home,id,target==='codexhost' && settings.desktop?'desktop':target)
+      const file=await findRollout(home,id,target==='codexhost' && (settings.desktop || settings.orca)?'desktop':target)
       if (!file) continue
-      const result=await readHandoff(home,file,{...request,desktop:settings.desktop})
-      if (!result || !inScope(settings.preferences, {...result, compact:request.compact}) ||
+      const result=await readHandoff(home,file,{...request,desktop:settings.desktop,orca:settings.orca,preferences:settings.preferences})
+      if (!result || result.status || !inScope(settings.preferences, {...result, compact:request.compact}) ||
+          result.group && (!settings.groupHandoff || result.group.blocked) ||
           result.goal.triggered || result.goal.updated || result.goal.status && result.goal.status!=='complete') continue
       const {turn,brief,surface:client}=result
-      const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd]))
+      if (client==='orca' && !await (settings.orcaClient || createOrca(home)).sourceFor(result,file)) continue
+      const branch=locked && await stoppedHostBranch(home,result,ended,runHost)
+      if (locked && !branch) continue
+      const key=digest(JSON.stringify([id,turn.turn_id,ended,provider,client,turn.model,brief.cwd,...(branch?[branch.key]:[])]))
       const project=encodeURIComponent(Array.from(path.basename(brief.cwd)).slice(0,48).join(''))
-      const choice={key,client,provider,project,ended,suffix:id.slice(-6)}
-      choices.push({choice,request:{...request,manualTurn:turn.turn_id}})
+      const choice={key,client,provider,project,ended,suffix:id.slice(-6),...(branch && {reuse:true})}
+      choices.push({choice,request:{...request,manualTurn:turn.turn_id,...(branch && {manualBranch:branch.key})}})
     } catch(error) {
       if (error.code!=='ENOENT') throw error
     }
@@ -49,8 +57,9 @@ export async function claimManual(home,usage,settings,action,now=Date.now()) {
     return {status:previous?.status || 'checking'}
   }
   async function finish(result) {
-    const status=['codexhost-started','codexhost-started-with-questions','belay-started','desktop'].includes(result) ? 'started' :
-      /unconfirmed|desktop-not-opened/.test(result) ? 'unconfirmed' : result==='duplicate' ? 'duplicate' : 'changed'
+    const status=['group-preparing','group-check-needed'].includes(result) ? result :
+      ['orca-started','codexhost-started','codexhost-started-with-questions','belay-started','desktop','resumed-background','forwarded'].includes(result) ? 'started' :
+      /unconfirmed|desktop-not-opened|needs-open/.test(result) ? 'unconfirmed' : result==='duplicate' ? 'duplicate' : 'changed'
     await writeFile(receipt,JSON.stringify({status}),{mode:0o600})
     return status
   }

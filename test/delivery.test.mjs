@@ -31,7 +31,7 @@ const uuid = n => {
   return stamp.slice(0, 8) + '-' + stamp.slice(8) + '-7000-8000-00000000000' + n.toString(16)
 }
 const source = uuid(1), provider = 'pirten', model = 'pirten/gpt-6.3-astra'
-const limit = 'pirten: 本会话累计调用已达 140 次上限，请新开会话继续'
+const limit = 'pirten: 本会话累计调用已达 100 次上限，请新开会话继续'
 const record = (type, payload, at = time) => JSON.stringify({timestamp: at.toISOString(), type, payload}) + '\n'
 const message = (role, text) => record('response_item', {type: 'message', role, content: [{type: 'input_text', text}]})
 const user = text => message('user', text)
@@ -63,8 +63,8 @@ function turnRecords(root, {id = 'task', text = '修复接续', approval = 'neve
     event('task_complete', {turn_id: id, ...(failed && {error: {message: limit}})}, at)
 }
 
-async function stopped(root, {originator = 'codex-tui', ...turn} = {}) {
-  const meta = {id: source, source: originator === 'codex-tui' ? 'cli' : 'vscode', originator, model_provider: 'magpie', cwd: root}
+async function stopped(root, {originator = 'codex-tui', modelProvider = 'magpie', ...turn} = {}) {
+  const meta = {id: source, source: originator === 'codex-tui' ? 'cli' : 'vscode', originator, model_provider: modelProvider, cwd: root}
   if (originator === 'shared') Object.assign(meta, {source: 'vscode', originator: 'codex-tui'})
   await writeFile(rollout(root, source), record('session_meta', meta) + turnRecords(root, turn))
   return candidate({session: source, native_session: source, t: time.toISOString(), ms: 0, agent: 'codex', req: model,
@@ -80,7 +80,8 @@ async function again(root, request, turn = {}) {
 
 // A minimal Codex: separate threads, their own queues, and queued input that
 // runs when a server loads the thread.
-function codex(root, {daemon = false, standalone = true, finish = true, approval = 'never', sandbox = 'danger-full-access'} = {}) {
+function codex(root, {daemon = false, standalone = true, finish = true, approval = 'never', sandbox = 'danger-full-access',
+    modelProvider = 'magpie'} = {}) {
   const calls = [], queue = [], settings = new Map()
   let threads = 1, items = 0
   const types = {'danger-full-access': 'dangerFullAccess', 'workspace-write': 'workspaceWrite'}
@@ -88,7 +89,7 @@ function codex(root, {daemon = false, standalone = true, finish = true, approval
   const reply = thread => {
     const saved = settings.get(thread) || {}
     const mode = saved.sandbox || sandbox
-    return {thread: {id: thread, source: 'vscode', originator: 'pirten_guard'}, model, modelProvider: 'magpie', cwd: root,
+    return {thread: {id: thread, source: 'vscode', originator: 'pirten_guard'}, model, modelProvider, cwd: root,
       approvalPolicy: saved.approvalPolicy || approval, approvalsReviewer: 'user', reasoningEffort: 'xhigh',
       activePermissionProfile: {id: profiles[mode]}, sandbox: mode === 'danger-full-access'
         ? {type: types[mode]} : {type: types[mode], networkAccess: false, writableRoots: [], excludeTmpdirEnvVar: false, excludeSlashTmp: false}}
@@ -119,11 +120,11 @@ function codex(root, {daemon = false, standalone = true, finish = true, approval
         }
         if (method === 'thread/inject_items') {
           await writeFile(rollout(root, thread), record('session_meta',
-            {id: thread, source: 'vscode', originator: 'pirten_guard', model_provider: 'magpie', cwd: root}))
+            {id: thread, source: 'vscode', originator: 'pirten_guard', model_provider: modelProvider, cwd: root}))
         }
         if (method === 'thread/settings/update') {
           await appendFile(rollout(root, thread), event('thread_settings_applied', {thread_id: thread, thread_settings: {
-            model, model_provider_id: 'magpie', approval_policy: params.approvalPolicy, approvals_reviewer: 'user',
+            model, model_provider_id: modelProvider, approval_policy: params.approvalPolicy, approvals_reviewer: 'user',
             reasoning_effort: params.effort, service_tier: params.serviceTier, disabled_plugin_ids: params.disabledPluginIds}}))
         }
         if (method === 'thread/resume') {
@@ -192,7 +193,7 @@ const notices = async root => (await readNotices(root)).map(({status, thread, ki
 const successRow = (n, extra = {}) => JSON.stringify({session:source, agent:'codex', provider, req:model,
   ep:'/v1/responses', t:time.toISOString(), ms:0, status:200, upstream_status:200, response_id:'response-' + n,
   ...extra}) + '\n'
-test('successful replies, warnings and retries through 140 calls never hand off, the next rejected turn does', async t => {
+test('successful replies, warnings and retries through 100 calls never hand off, the next rejected turn does', async t => {
   for (const originator of ['codex-tui', 'Codex Desktop']) {
     const root = await home(t), found = []
     const file = rollout(root, source), usage = path.join(root, 'usage.jsonl')
@@ -201,18 +202,18 @@ test('successful replies, warnings and retries through 140 calls never hand off,
     const completed = event('task_complete', {turn_id:'task'})
     let log = (await readFile(file,'utf8')).replace(completed,'')
     await poll(+time, provider)
-    for (let n = 1; n <= 140; n++) {
-      // Ten retries or tool calls leave 130 assistant replies.
+    for (let n = 1; n <= 100; n++) {
+      // Ten retries or tool calls leave 90 assistant replies.
       if (n > 10) log += record('token_usage_record', {turn_id:'task', thread_id:source, response_id:'response-' + n})
-      const warning = n === 119 ? {err:'119 次调用 / 340K 输入预警'} : n === 121 ? {err:'111 轮预警'} : {}
+      const warning = n === 85 ? {err:'85 次调用 / 212.5K 输入预警'} : n === 95 ? {err:'85 轮预警'} : {}
       await appendFile(usage, successRow(n, warning))
-      if (![56,67,70,80,95,99,100,111,119,121,130,139,140].includes(n)) continue
+      if (![56,67,70,80,85,90,95,99,100].includes(n)) continue
       await writeFile(file, log + completed)
       await poll(+time, provider)
       assert.deepEqual(found, [], 'successful response ' + n)
       assert.deepEqual((await json(cursorFile(root))).pending, [])
     }
-    await appendFile(usage, successRow(141, {status:400, upstream_status:400, err:limit, response_id:undefined}))
+    await appendFile(usage, successRow(101, {status:400, upstream_status:400, err:limit, response_id:undefined}))
     await poll(+time, provider)
     assert.equal(found.length, 1)
     assert.equal(found[0].trigger, 'turn')
@@ -518,6 +519,24 @@ test('a finished successor still receives the new message, run in the background
     assert.match(await readFile(rollout(root, uuid(2)), 'utf8'), /再补一个要求/)
     assert.equal(opened.length, originator === 'codex-tui' ? 0 : 2)
     assert.ok(opened.every(thread => thread === uuid(2)))
+  }
+})
+
+test('desktop follow-ups and interrupted background turns resume the original openai provider', async t => {
+  for (const finish of [true, false]) {
+    const root = await home(t)
+    const server = codex(root, {modelProvider:'openai', finish})
+    const first = await stopped(root, {originator:'codex_work_desktop', modelProvider:'openai'})
+    const request = {...first, deliveryMode:'background'}
+    assert.equal(await go(root, request, server), 'resumed-background')
+    if (finish) {
+      assert.equal(await go(root, await again(root, request), server), 'resumed-background')
+    } else {
+      assert.equal(await watchRuns(root, new Set([provider]), server.tools), true)
+    }
+    assert.equal(server.started, 1)
+    const resumes = server.calls.filter(c => c.method === 'thread/resume' && c.shared !== undefined)
+    assert.deepEqual(resumes.map(c => c.params.modelProvider), ['openai', 'openai'])
   }
 })
 
@@ -1204,7 +1223,7 @@ test('the saved options tell a retired host that the plugin or supplier was swit
 
 test('a delayed continuation is dropped once the saved options deselect its supplier', {skip: process.platform !== 'win32'}, async t => {
   const root = await home(t)
-  const config = path.join(root, '.config', 'magpie')
+  const config = path.join(root, 'custom config', 'magpie')
   await mkdir(config, {recursive: true})
   await writeFile(path.join(config, 'usage.jsonl'), '')
   await writeFile(path.join(config, 'plugins.json'), JSON.stringify({plugins: [
@@ -1224,7 +1243,10 @@ test('a delayed continuation is dropped once the saved options deselect its supp
     process.exit(0)
   `)
   const {stdout} = await promisify(execFile)(process.execPath, [script], {windowsHide: true, timeout: 30_000,
-    env: {...process.env, USERPROFILE: root, HOME: root, CODEX_HOME: path.join(root, '.codex')}})
+    env: {...process.env, USERPROFILE: root, HOME: root, CODEX_HOME: path.join(root, '.codex'),
+      XDG_CONFIG_HOME: path.dirname(config)}})
+  const cursor = JSON.parse(await readFile(cursorFile(path.join(root, '.codex')), 'utf8'))
+  assert.equal(cursor.offset, (await readFile(path.join(config, 'usage.jsonl'))).length)
   assert.doesNotMatch(stdout, /\[pirten-handoff\]/, 'no transfer was attempted')
 })
 
