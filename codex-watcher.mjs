@@ -15,7 +15,6 @@ import { pollDesktopArchives } from './windows-archive.mjs'
 import { directXingchi } from './xingchi.mjs'
 
 const hour = 3600_000
-const binaries = process.platform === 'darwin' ? macBinaries : codexBinaries
 
 export function configuredXingchi(home) {
   const file = path.join(home, 'config.toml')
@@ -47,8 +46,9 @@ export async function expireDirectBriefs(home, now = Date.now(), options) {
   }
 }
 
-export function createNativeGuard(home, {options, gateway, standalone = false, report = () => {}, status = () => {},
-    routes = configuredXingchi, index = recentCodexThreads, deliver = transfer, now = Date.now} = {}) {
+export function createNativeGuard(home, {options, gateway, report = () => {}, status = () => {},
+    routes = configuredXingchi, index = recentCodexThreads, deliver = transfer, now = Date.now,
+    binaries = process.platform === 'darwin' ? macBinaries : codexBinaries, open} = {}) {
   const changed = new Set(), cache = new Map(), running = new Map(), completed = new Set()
   const retry = new Map(), received = new Set()
   const started = now()
@@ -80,6 +80,22 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
       request.ended > (saved.xingchiSince || 0) && inScope(continuation(saved), request)
   }
 
+  function stopListening() {
+    listener?.close()
+    listener = undefined
+    changed.clear()
+    retry.clear()
+  }
+
+  // Only the Magpie hook that started this guard can restart it after unload.
+  function stop() {
+    stopped = true
+    clearInterval(timer)
+    stopListening()
+    enabledRoutes = new Set()
+    for (const job of running.values()) job.controller.abort()
+  }
+
   function submit(request, settings) {
     const key = request.id + ':' + request.turn
     if (stopped || running.has(key) || completed.has(key)) return
@@ -101,7 +117,7 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
     job.done = (async () => {
       let outcome
       try {
-        outcome = await deliver(home, {...request, active, signal: controller.signal, standalone,
+        outcome = await deliver(home, {...request, active, signal: controller.signal,
           onScope: scope => { job.request = {...request, ...scope} },
           preferences: continuation(settings), resumeAfterStop: settings.xingchiResumeAfter,
           archiveOriginal: settings.archiveOriginal === true && process.platform === 'win32',
@@ -149,21 +165,27 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
     const sources = [...enabledRoutes]
     const scope = JSON.stringify([sources, blocked, settings.xingchiSince, settings.targets, settings.triggers])
     if (scope === lastScope) return
-    for (const {request, controller} of running.values()) {
-      if (!allowed(request.provider, request)) controller.abort()
+    const cancelling = []
+    for (const {request, controller, done} of running.values()) {
+      if (allowed(request.provider, request)) continue
+      controller.abort()
+      cancelling.push(done)
+    }
+    // A transfer aborted while adding a message first withdraws its own item.
+    // Sweep only after it has finished saving or removing the pending record.
+    await Promise.allSettled(cancelling)
+    for (const [key, {request}] of retry) {
+      if (!allowed(request.provider, request)) retry.delete(key)
     }
     const commands = []
     const command = async index => {
       if (!commands.length) for await (const binary of binaries('desktop')) commands.push(binary)
       return commands[index || 0]
     }
-    // A standalone watcher can run while the Magpie integration is off.
-    const keep = (provider, request) => !blocked &&
-      (Boolean(request.standalone) !== standalone || allowed(provider, request))
-    await withdrawPending(home, command, keep, undefined, true)
-    const requests = await recoverPending(home, enabledRoutes, settings.xingchiSince, true)
+    await withdrawPending(home, command, allowed, open, true)
+    const requests = enabledRoutes.size ? await recoverPending(home, enabledRoutes, settings.xingchiSince, true) : []
     for (const request of requests) {
-      if (Boolean(request.standalone) !== standalone || !allowed(request.provider, request)) continue
+      if (!allowed(request.provider, request)) continue
       const key = request.id + ':' + request.turn
       if (time - request.ended <= 7 * 24 * hour && !running.has(key)) retry.set(key, {request, after: time})
     }
@@ -171,21 +193,29 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
   }
 
   async function scan() {
-    const settings = options() || {enabled: false}
+    const settings = options()
     const time = now()
+    if (!settings) {
+      // A retired host may outlive a plugin removal or a settings reload.
+      stop()
+      update('off')
+      await reconcile({}, time, false)
+      return
+    }
     const enabled = settings.enabled !== false
     const direct = enabled && settings.xingchiEnabled === true
     const providers = enabled && gateway && settings.nativeFailures !== false ? selectedProviders(settings) : new Set()
     const routesNow = direct ? routes(home) : new Set()
     let paused = direct && await isStopped(home, settings.xingchiResumeAfter, true)
+    if (stopped) return
     enabledRoutes = paused ? new Set() : routesNow
-    if (!enabledRoutes.size && !providers.size) {
-      listener?.close()
-      listener = undefined
-      changed.clear()
+    if (!enabledRoutes.size) {
       update(!direct ? 'off' : paused ? 'blocked' : 'missing')
       if (lastScope || direct || settings.xingchiSince) await reconcile(settings, time, paused)
-      return
+      if (!providers.size) {
+        stopListening()
+        return
+      }
     }
     if (!root) {
       const folder = path.join(home, 'sessions')
@@ -206,6 +236,7 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
       // Retain filesystem notifications across a busy or replaced index.
       if (!rows) for (const id of touched) changed.add(id)
     }
+    if (stopped) return
     if (!rows) { update(direct ? 'waiting' : 'off'); return }
     const requests = []
     for (const row of rows) {
@@ -215,7 +246,7 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
         throw error
       }
       if (!request || request.ended < context.since) continue
-      if (request.direct && request.ended <= (settings.xingchiSince || (standalone ? started : 0))) continue
+      if (request.direct && request.ended <= (settings.xingchiSince || started)) continue
       if (!request.direct && request.ended <= (settings.resumeAfterStop || 0)) continue
       if (request.blocked) {
         if (paused) continue
@@ -224,6 +255,7 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
         await recordStop(home, {session: request.id, category: 'rejected'}, time, true)
       } else requests.push(request)
     }
+    if (stopped) return
     update(!direct ? 'off' : !routesNow.size ? 'missing' : !enabledRoutes.size ? 'blocked' : 'listening')
     if (direct || lastScope || settings.xingchiSince) await reconcile(settings, time, paused)
     for (const request of requests) {
@@ -271,10 +303,7 @@ export function createNativeGuard(home, {options, gateway, standalone = false, r
       return timer
     },
     async close() {
-      stopped = true
-      clearInterval(timer)
-      listener?.close()
-      for (const job of running.values()) job.controller.abort()
+      stop()
       await busy
       await Promise.allSettled([...running.values()].map(job => job.done))
     }

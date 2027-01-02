@@ -229,7 +229,8 @@ function viewerEnabled() {
 }
 
 const panel = historyPanel(home, {allowed: viewerEnabled})
-const refreshStatus = process.platform === 'win32' && process.versions.bun
+const pluginHost = process.versions.bun && !import.meta.main
+const refreshStatus = process.platform === 'win32' && pluginHost
   ? startStatus(home, () => Boolean(timer), observed, () => panel.read(viewerEnabled(), recentSession))
   : undefined
 
@@ -266,7 +267,7 @@ export function retryDelay(retry, reason) {
 export function savedSwitch(plugins, folder) {
   const plugin = installedPlugin(plugins, folder)
   if (plugin?.off || plugin?.disabled) return () => false
-  if (!plugin) return () => true
+  if (!plugin) return (_, request) => !request?.nativeError
   const options = plugin.options || {}
   const providers = selectedProviders(options)
   const preferences = continuation(options)
@@ -278,7 +279,8 @@ function savedOn(provider, request) {
   try {
     return savedSwitch(JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, '')).plugins, folder)(provider, request)
   } catch {
-    return true // Missing or being rewritten: keep what this host was told.
+    // A native event has no incoming Magpie request proving that we're enabled.
+    return !request?.nativeError
   }
 }
 
@@ -491,7 +493,8 @@ export function deliveryMode(options) {
 function configure(options) {
   const providers = selectedProviders(options)
   const preferences = continuation(options)
-  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact, ...providers].join('|')
+  const scope = [preferences.targets.join(), preferences.triggers.join(), preferences.compact,
+    options?.nativeFailures !== false, ...providers].join('|')
   const changed = settings?.scope !== scope
   settings = {
     providers, preferences, scope,
@@ -614,24 +617,29 @@ export function installedOptions(plugins, folder) {
   if (plugin && !plugin.off && !plugin.disabled) return plugin.options ?? {providers: ['pirten']}
 }
 
+// The gateway host imports the hook even before the first request. Recheck the
+// installed copy on each scan and immediately before delivery. A partial write
+// throws, so the guard waits for a valid snapshot instead of trusting stale options.
+export function readPluginOptions(file, root) {
+  const {plugins} = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''))
+  if (!Array.isArray(plugins)) throw new Error('invalid-plugin-list')
+  return installedOptions(plugins, root)
+}
+
 const macGuard = process.platform === 'darwin' ? createGuard({
   home, usage, platform: 'darwin', durable: true, queue: archiveQueue(home, config), observed,
   statusPublisher: (dir, watching, state) => startStatus(dir, watching, state, () => panel.read(viewerEnabled(), recentSession))
 }) : undefined
 
-if (process.versions.bun && (refreshStatus || macGuard)) {
+if (pluginHost && (refreshStatus || macGuard)) {
   try {
-    const {plugins} = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
-    const options = installedOptions(plugins, folder)
+    const savedOptions = () => readPluginOptions(config, folder)
+    const options = savedOptions()
     if (options && macGuard) void macGuard.start(options).catch(logError)
     else if (options) configure(options)
     if (options) {
-      // Start on host load. A direct session will never reach onRequest.
       const guard = createNativeGuard(home, {
-        options() {
-          const saved = JSON.parse(readFileSync(config, 'utf8').replace(/^\uFEFF/, ''))
-          return installedOptions(saved.plugins, folder)
-        },
+        options: savedOptions,
         gateway: macGuard ? undefined : schedule,
         status(value) { observed.xingchi = value; refreshStatus?.() },
         report(id, outcome) {
@@ -640,6 +648,7 @@ if (process.versions.bun && (refreshStatus || macGuard)) {
           refreshStatus?.()
         }
       })
+      process.once('exit', () => { void guard.close() })
       guard.start()
     }
   } catch (error) { logError(error) }

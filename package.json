@@ -1,10 +1,10 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.18.0-xingchi.1",
+  "version": "1.18.0-xingchi.2",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · 通过网关记录和 Codex 原生失败事件接续任务，支持星驰直连守护。",
+  "description": "Pirten百轮守护 · Magpie 插件，在插件内监听 Codex 原生失败事件，支持 Pirten 接续和星驰守护。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -24,7 +24,6 @@
     "codex-watcher.mjs",
     "native-failures.mjs",
     "xingchi.mjs",
-    "bin/codex-handoff.mjs",
     "usage.mjs",
     "privacy.middleware.mjs",
     "handoff.mjs",
@@ -150,7 +149,6 @@
     "test:terminal:macos": "python3 -B test/test_same_tab_macos.py"
   },
   "bin": {
-    "codex-guard": "./bin/codex-guard",
-    "codex-handoff": "./bin/codex-handoff.mjs"
+    "codex-guard": "./bin/codex-guard"
   }
 }

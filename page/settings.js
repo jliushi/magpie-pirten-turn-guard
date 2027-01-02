@@ -224,7 +224,7 @@ const directStates = {
   waiting: '等待 Codex 创建本地会话',
   missing: '未找到星驰直连配置，请检查 Codex 的供应商地址。',
   blocked: '星驰守护已暂停。请先处理历史校验或账号限制，再恢复。',
-  unavailable: '暂时无法读取 Codex 的配置或会话索引，正在重试。'
+  unavailable: '暂时无法读取 Magpie 插件配置或 Codex 会话信息，正在重试。'
 }
 
 const directDelivery = {

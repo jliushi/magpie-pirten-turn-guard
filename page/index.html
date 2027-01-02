@@ -67,14 +67,14 @@
             <span>用 Codex 原生失败记录补接</span>
             <input id="nativeFailures" type="checkbox" role="switch" aria-describedby="native-help" checked>
           </label>
-          <small id="native-help">用量记录漏记时，核对所选供应商的主会话。只有本轮明确记录 HTTP 400 和到限原因才接续。</small>
+          <small id="native-help">网关用量漏记时，插件会核对 Codex 在本机保存的失败原因。所选供应商的主会话须同时记录 HTTP 400 和到限原因。</small>
         </div>
         <div class="native-setting">
           <label>
             <span>星驰守护 · 官方 Codex 直连</span>
             <input id="xingchiEnabled" type="checkbox" role="switch" aria-describedby="xingchi-help xingchi-status">
           </label>
-          <small id="xingchi-help">先在官方 Codex 配置星驰直连。守护只读本机失败记录，确认轮数到限后新开会话。请勿通过 Magpie 转发星驰。</small>
+          <small id="xingchi-help">守护在 Magpie 插件内运行，随插件停用。模型请求由官方 Codex 直连星驰。请先关闭旧插件对星驰的历史折叠。</small>
           <p id="xingchi-status" role="status" hidden></p>
           <button id="resumeXingchi" type="button" hidden>恢复星驰守护</button>
         </div>

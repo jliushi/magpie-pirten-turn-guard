@@ -149,7 +149,7 @@ try {
     let pending, state
     guard = createNativeGuard(home, {
       now: () => Date.parse(failed.timestamp) + 2000,
-      options: () => ({xingchiEnabled:true, archiveOriginal:true, delaySeconds:1}),
+      options: () => ({xingchiEnabled:true, xingchiSince:Date.parse(failed.timestamp)-1, archiveOriginal:true, delaySeconds:1}),
       routes: () => new Set([provider]), status: value => { state = value },
       deliver(dir, request) {
         assert.equal(request.turn, failed.payload.turn_id)

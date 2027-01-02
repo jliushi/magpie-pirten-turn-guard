@@ -8,6 +8,7 @@ import {createNativeGuard, expireDirectBriefs} from '../codex-watcher.mjs'
 import {cleanupReadBrief, digest, handoffFolder, readHandoff, selectedProviders, surfaceFile, turnKey} from '../handoff.mjs'
 import {recoverPending, transfer, watchRuns} from '../launch.mjs'
 import {indexedFile, nativeFailure, readTail, terminalEvent} from '../native-failures.mjs'
+import {readPluginOptions, savedSwitch} from '../pirten.hooks.mjs'
 import {onProvider} from '../privacy.middleware.mjs'
 import {isStopped, recordStop} from '../stop.mjs'
 import {successorFor} from '../successor.mjs'
@@ -34,6 +35,17 @@ const direct = failure()
 const binaries = () => [['offline']]
 const forbidden = () => assert.fail('unexpected delivery')
 const json = async file => JSON.parse(await readFile(file,'utf8'))
+
+test('Magpie is the only guard entry and both settings pages remain usable', async () => {
+  const pkg = await json(new URL('../package.json', import.meta.url))
+  assert.equal(pkg.magpie.hooks, './pirten.hooks.mjs')
+  assert.deepEqual(pkg.bin, {'codex-guard':'./bin/codex-guard'})
+  assert.deepEqual(pkg.files.filter(name => name.startsWith('bin/')), ['bin/codex-guard'])
+  assert.equal(pkg.magpie.options.xingchiEnabled, false)
+  assert.equal(pkg.magpie.options.nativeFailures, true)
+  assert.deepEqual(await readFile(new URL('../page/index.html', import.meta.url)),
+    await readFile(new URL('../page/providers.html', import.meta.url)))
+})
 
 async function fixture(t, row = meta, error = limit) {
   const base = await realpath(os.tmpdir())
@@ -252,19 +264,19 @@ test('a changed effective provider after preparation prevents queuing any input'
   assert.deepEqual(server.queue,[])
 })
 
-test('a direct delivery interrupted before setup is recovered only by its own watcher and never as a gateway job', async t => {
+test('a Magpie host reload recovers an interrupted Xingchi delivery only through its direct queue', async t => {
   const f = await fixture(t)
   const broken = async () => { throw new Error('app-server-closed') }
-  const failed = await transfer(f.home, {...direct,standalone:true}, forbidden, broken, forbidden, async () => {}, {binaries})
+  const failed = await transfer(f.home, direct, forbidden, broken, forbidden, async () => {}, {binaries})
   assert.equal(failed,'app-server-failed')
   assert.deepEqual(await recoverPending(f.home,context.routes),[])
   const [pending] = await recoverPending(f.home,context.routes,0,true)
-  assert.equal(pending.standalone,true)
+  assert.equal(pending.direct,true)
   assert.equal(pending.nativeError,direct.nativeError)
   assert.equal(pending.turn,direct.turn)
   const server = app(f)
   let delivery
-  const guard = createNativeGuard(f.home,{standalone:true, options:()=>({xingchiEnabled:true,deliveryMode:'background'}),
+  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,deliveryMode:'background'}),
     routes:()=>context.routes,index:async()=>[],now:()=>time+300000,
     deliver(_,request) { delivery = server.go(request); return delivery }})
   t.after(()=>guard.close())
@@ -279,7 +291,7 @@ test('a late-indexed file is checked again at the deadline and a new turn cancel
   const f = await fixture(t)
   let now = time, first = true
   const found = []
-  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,delaySeconds:3}),routes:()=>context.routes,
+  const guard = createNativeGuard(f.home,{options:()=>({xingchiEnabled:true,xingchiSince:time-1,delaySeconds:3}),routes:()=>context.routes,
     index:async(_,__,ids)=>{
       if (!first && !ids.includes(source)) return []
       first = false
@@ -349,4 +361,87 @@ test('native Pirten fallback is independent of Xingchi and is disabled by the sa
   assert.equal(found.length,1)
   assert.equal(found[0].provider,'pirten')
   assert.equal((await readHandoff(f.home,f.file,found[0])).turn.turn_id,'failed')
+  assert.equal(savedSwitch([], f.home)('pirten',found[0]),false)
+})
+
+async function pluginSettings(f) {
+  const file = path.join(f.home, 'plugins.json')
+  const options = {enabled:true, xingchiEnabled:true, xingchiSince:time-1000, providers:[], deliveryMode:'background'}
+  const save = (entry = {}) => writeFile(file, JSON.stringify({plugins:entry ? [{spec:f.home,options,...entry}] : []}))
+  await save()
+  return {file, save, read:() => readPluginOptions(file, f.home)}
+}
+
+for (const [name, entry] of [['off', {off:true}], ['disabled', {disabled:true}], ['removed', null]]) {
+  test('Magpie plugin ' + name + ' aborts a delivery and retires the listener until the next host load', async t => {
+    const f = await fixture(t)
+    const settings = await pluginSettings(f)
+    const states = [], jobs = []
+    let reads = 0
+    const guard = createNativeGuard(f.home, {
+      options:settings.read, routes:()=>context.routes, now:()=>time+4000,
+      index:async()=>{reads++; return [f.row]}, status:value=>states.push(value),
+      deliver:(_,job) => new Promise(resolve => {
+        jobs.push(job)
+        job.signal.addEventListener('abort', () => resolve('continued'), {once:true})
+      })
+    })
+    t.after(()=>guard.close())
+    guard.start()
+    await guard.poll()
+    assert.equal(jobs.length,1)
+    assert.ok(jobs[0].active())
+    await settings.save(entry)
+    assert.equal(jobs[0].active(),false)
+    await guard.poll()
+    assert.ok(jobs[0].signal.aborted)
+    assert.equal(states.at(-1),'off')
+    await settings.save()
+    await appendFile(f.file,end(limit,'after-unload'))
+    await guard.poll()
+    assert.equal(reads,1)
+    assert.equal(jobs.length,1)
+  })
+}
+
+test('Magpie settings changes withdraw only unconsumed Xingchi messages, even with no index', async t => {
+  for (const entry of [{off:true},{disabled:true},null,{options:{enabled:false}},{options:{xingchiEnabled:false}}]) {
+    const f = await fixture(t)
+    const settings = await pluginSettings(f)
+    const server = app(f)
+    const states = []
+    const guard = createNativeGuard(f.home, {options:settings.read, routes:()=>context.routes, now:()=>time+5000,
+      binaries, open:server.open, status:value=>states.push(value), index:async()=>[], deliver:forbidden})
+    t.after(()=>guard.close())
+    assert.equal(await server.go(),'needs-open')
+    await guard.poll()
+    assert.equal(server.queue.length,1)
+    await writeFile(settings.file, '{')
+    await guard.poll()
+    assert.equal(states.at(-1),'unavailable')
+    assert.equal(server.queue.length,1)
+    await settings.save(entry)
+    await guard.poll()
+    assert.equal(states.at(-1),'off')
+    assert.equal(server.queue.length,0)
+    assert.deepEqual(server.calls.filter(c=>c.method==='thread/queue/delete').map(c=>c.params.queuedSubmissionId),['queued'])
+    assert.equal(existsSync(path.join(f.folder,'pending.json')),false)
+    assert.equal((await json(path.join(f.folder,'successor.json'))).cancelled,true)
+    assert.equal(await readFile(f.file,'utf8'),f.data)
+  }
+})
+
+test('without a saved enable time a newly loaded Magpie plugin only accepts new Xingchi failures', async t => {
+  const f = await fixture(t)
+  let now = time+1000
+  const turns = []
+  const guard = createNativeGuard(f.home, {options:()=>({xingchiEnabled:true}), routes:()=>context.routes,
+    now:()=>now, index:async()=>[f.row], deliver:async(_,job)=>{turns.push(job.turn); return 'desktop'}})
+  t.after(()=>guard.close())
+  await guard.poll()
+  assert.deepEqual(turns,[])
+  await appendFile(f.file,end(limit,'fresh',now+1))
+  now += 4000
+  await guard.poll()
+  assert.deepEqual(turns,['fresh'])
 })

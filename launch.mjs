@@ -1156,8 +1156,7 @@ export async function transfer(home, request, launch, prepare,
       if (key && !existsSync(pendingFile)) {
         const {id, model, provider, startedAt, ended, limit, background, compact} = request
         await writeAtomic(pendingFile, JSON.stringify({id, model, provider, startedAt, ended, limit, background, compact,
-          surface, trigger: result.trigger, turn: turn.turn_id, nativeError: request.nativeError, direct: request.direct,
-          ...(request.standalone && {standalone: true})}))
+          surface, trigger: result.trigger, turn: turn.turn_id, nativeError: request.nativeError, direct: request.direct}))
       }
       try {
         let live, stale = []
@@ -1513,7 +1512,7 @@ export async function recoverPending(home, providers, resumedAt = 0, directOnly 
     if (!existsSync(file)) continue
     try {
       const {id, provider, startedAt, ended, model, turn, limit, trigger, surface, background, compact, run, waiting,
-        preemptive, nativeError, direct, standalone} =
+        preemptive, nativeError, direct} =
         JSON.parse(await readFile(file, 'utf8'))
       if (Boolean(direct) !== directOnly || id !== match[1] || !providers.has(provider) || typeof turn !== 'string' ||
           (direct ? typeof model !== 'string' || !/^[\w.-]+$/.test(model) || !nativeError : !isModelRoute(model)) ||
@@ -1522,7 +1521,7 @@ export async function recoverPending(home, providers, resumedAt = 0, directOnly 
       // Waiting for the user, or already in a background run: watchRuns follows it.
       if (preemptive || waiting || run?.followup || (run && await handoffStarted(home, run.thread, id))) continue
       requests.push({id, provider, startedAt, ended, model, turn, limit, trigger, surface, background, compact, retry: 1,
-        ...(nativeError && {nativeError}), ...(direct && {direct}), ...(standalone && {standalone})})
+        ...(nativeError && {nativeError}), ...(direct && {direct})})
     } catch {
       // An incomplete record cannot identify a specific turn.
     }
