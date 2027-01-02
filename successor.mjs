@@ -8,6 +8,7 @@ import path from 'node:path'
 import { isDeepStrictEqual as equal, promisify } from 'node:util'
 import { branchPrompt, digest, findRollout, handoffFolder, handoffTag, samePath, surfaceFile, threadLines, userText } from './handoff.mjs'
 import { directXingchi } from './xingchi.mjs'
+import { controlChannel } from './codex-control.mjs'
 
 const run = promisify(execFile)
 export const threadId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/
@@ -29,8 +30,7 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
   child.on('error', () => fail(new Error('app-server-missing')))
   child.on('close', () => fail(new Error('app-server-closed')))
   child.stdin.on('error', () => fail(new Error('app-server-closed')))
-  const send = message => child.stdin.write(JSON.stringify(message) + '\n')
-  createInterface({input: child.stdout}).on('line', line => {
+  function receive(line) {
     let message
     try { message = JSON.parse(line) } catch { return }
     // A background handoff cannot answer interactive requests for the user.
@@ -45,7 +45,10 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
     waiting.delete(message.id)
     if (message.error) call.reject(new Error('app-server-refused'))
     else call.resolve(message.result)
-  })
+  }
+  const control = shared === 'control' && controlChannel(child, receive, fail)
+  if (!control) createInterface({input: child.stdout}).on('line', receive)
+  const send = control ? control.send : message => child.stdin.write(JSON.stringify(message) + '\n')
   return {
     // A standalone server owns the task. Install this listener before resume
     // so a fast start or finish cannot race its RPC reply.
@@ -88,7 +91,8 @@ export function appServer(codex, env, timeout = 60_000, shared = false) {
     async close() {
       if (child.exitCode !== null) return
       const timer = setTimeout(() => child.kill(), 10_000)
-      child.stdin.end()
+      if (control) control.close()
+      else child.stdin.end()
       await exited
       clearTimeout(timer)
     }
@@ -212,11 +216,15 @@ function resumeSettings({start}) {
 // The strict settings. Reasoning effort, service tier, reasoning summary,
 // personality and mode text only affect style, so they never stop delivery.
 function checkThread(response, options, id) {
-  const {start, policy, derived} = options
+  const {start} = options
   if (!threadId.test(id) || response?.thread?.id !== id || response.thread.source !== 'vscode' ||
       response.thread.originator !== 'pirten_guard') profileError('thread')
   if (options.desktop && (response.thread.cwd !== start.cwd || response.thread.threadSource !== 'user' ||
       (response.thread.projectId ?? null) !== (start.projectId ?? null))) profileError('project')
+  checkSettings(response, options)
+}
+
+function checkSettings(response, {start, policy, derived}) {
   if (response.modelProvider !== start.modelProvider) profileError('provider')
   if (typeof response.cwd !== 'string' || !samePath(response.cwd, start.cwd)) profileError('cwd')
   if (response.model !== start.model) profileError('model')
@@ -273,7 +281,7 @@ async function checkPersisted(home, thread, turn, {start, update}) {
   }).filter(([, differs]) => differs).map(([name]) => name)
 }
 
-function environment(home) {
+export function environment(home) {
   const env = {...process.env, CODEX_HOME: home}
   delete env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE
   return env
@@ -308,10 +316,22 @@ async function verifyEmptyThread(codex, home, thread, turn, options, open) {
   }
 }
 
-async function checkDirectRoute(server, turn, cwd) {
+export async function checkDirectRoute(server, turn, cwd) {
   if (!turn.directProvider) return
   const {config} = await server.call('config/read', {cwd, includeLayers: false})
   if (!directXingchi(config, turn.directProvider)) profileError('direct-provider')
+}
+
+// A cold read of the source must retain Codex's persisted permissions. Do not
+// replace them with settings from the Magpie host's environment.
+export async function loadOriginal(server, threadId, turn, cwd) {
+  const options = threadOptions(turn, cwd)
+  const response = await server.call('thread/resume', {threadId, excludeTurns: true})
+  if (response?.thread?.id !== threadId) profileError('thread')
+  checkSettings(response, options)
+  if (!same(response.disabledPluginIds ?? [], options.update.disabledPluginIds)) profileError('plugins')
+  const profile = turn.applied?.active_permission_profile?.id
+  if (profile && response.activePermissionProfile?.id !== profile) profileError('permissions')
 }
 
 export async function prepareSuccessor(codex, home, {turn, cwd, existing, saveTarget, title, desktop, modelProvider}, open = withServer) {

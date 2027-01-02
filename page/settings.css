@@ -75,6 +75,9 @@ p { color: var(--muted); margin: 10px 0 22px }
 .native-setting { padding-bottom: 14px; border-block-start: 1px solid var(--line) }
 .native-setting label { padding-bottom: 4px }
 .native-setting small { display: block }
+#xingchi-options { margin: 10px 0; padding-inline-start: 12px; border-inline-start: 2px solid var(--line) }
+#xingchi-options label { font-size: 14px; padding: 9px 0; gap: 8px }
+#xingchi-options select { flex-shrink: 1; text-overflow: ellipsis }
 #xingchi-status { margin: 8px 0 4px; font-size: 13px; color: inherit }
 fieldset { background: light-dark(#fff, #1c2224); margin: 0; padding: 0 18px; border: 1px solid var(--line); border-radius: 12px; min-width: 0 }
 .provider-settings { padding: 17px 0; border-bottom: 1px solid var(--line) }

@@ -16,7 +16,7 @@
       <h1>Pirten百轮守护</h1>
       <span id="runtime-state" role="status"></span>
     </header>
-    <p class="intro">Pirten 返回 HTTP 400 且本轮失败，或星驰明确提示会话到限时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置，接续会消耗额度。</p>
+    <p class="intro">Pirten 返回 HTTP 400 且本轮失败时，插件在本地生成交接提示，不调用模型。新会话沿用原模型设置。星驰到限时默认由官方 Codex 在原会话压缩上下文。压缩和继续任务会消耗额度。</p>
     <div id="pathway" hidden>
       <span id="hook-state"></span><span aria-hidden="true">→</span><span id="server-state"></span>
     </div>
@@ -79,7 +79,28 @@
             <span>星驰守护 · 官方 Codex 直连</span>
             <input id="xingchiEnabled" type="checkbox" role="switch" aria-describedby="xingchi-help xingchi-status">
           </label>
-          <small id="xingchi-help">守护在 Magpie 插件内运行，随插件停用。模型请求由官方 Codex 直连星驰。请先关闭旧插件对星驰的历史折叠。</small>
+          <small id="xingchi-help">守护随 Magpie 插件启停。模型请求由官方 Codex 直连星驰。请先关闭旧插件对星驰的历史折叠。</small>
+          <div id="xingchi-options" hidden>
+            <label>
+              <span>星驰到限时</span>
+              <select id="xingchiStrategy" aria-describedby="xingchi-action">
+                <option value="compact">原会话原生压缩</option>
+                <option value="handoff">新会话接续</option>
+              </select>
+            </label>
+            <small id="xingchi-action"></small>
+            <div id="xingchi-compact-options">
+              <label>
+                <span>压缩成功后自动继续原任务</span>
+                <input id="xingchiContinue" type="checkbox" role="switch" checked>
+              </label>
+              <label>
+                <span>无法压缩时允许新会话接续</span>
+                <input id="xingchiFallback" type="checkbox" role="switch" aria-describedby="xingchi-fallback-help">
+              </label>
+              <small id="xingchi-fallback-help">仅在无法启动原生压缩或压缩本身也被轮数上限拒绝时生效。结果未确认时会停止，避免重复发送。</small>
+            </div>
+          </div>
           <p id="xingchi-status" role="status" hidden></p>
           <button id="resumeXingchi" type="button" hidden>恢复星驰守护</button>
         </div>
@@ -250,7 +271,7 @@
           <summary>什么时候会自动接续？</summary>
           <p class="mac">Mac 接续前会确认原对话仍停在同一轮。原对话恢复、取消、出现权限或安全限制时跳过。</p>
           <p>Magpie 记录所选供应商返回 HTTP 400，且 Codex 同一轮以错误结束时，插件会尝试接续一次。默认也处理其他上游 400，报错内容可以为空。</p>
-          <p>星驰直连只在明确达到会话轮数上限时接续。普通限流、取消和网络重试会跳过。也可自行使用原生 <code>/compact</code> 或 <code>/new</code>。</p>
+          <p>星驰仅在 Codex 记录明确的会话轮数上限时触发。每次到限最多启动一次原生 <code>/compact</code>，确认成功后才发送继续任务的消息。若已有新消息或排队任务，优先交给用户处理。</p>
         </details>
         <details>
           <summary>新会话会接到哪些内容？</summary>

@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { controlChannel } from '../codex-control.mjs'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -76,6 +78,33 @@ test('the app-server client speaks JSON lines and refuses server requests', asyn
   await proxy.close()
   const missing = appServer([path.join(root, 'no-such-codex.exe')], process.env)
   await assert.rejects(missing.call('initialize', {}), /app-server/)
+})
+
+test('Codex control socket waits for its upgrade, masks client requests and accepts split messages with interleaved pings', () => {
+  const child = {stdin:new PassThrough(),stdout:new PassThrough()}
+  const replies = []
+  const channel = controlChannel(child, line => replies.push(JSON.parse(line)), assert.fail)
+  const key = /Sec-WebSocket-Key: (\S+)/.exec(child.stdin.read().toString())[1]
+  const accept = createHash('sha1').update(key+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+  const request = {method:'thread/read',params:{threadId:id},id:1}
+  channel.send(request)
+  assert.equal(child.stdin.read(),null)
+  child.stdout.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n')
+  child.stdout.write('Sec-WebSocket-Accept: '+accept+'\r\n\r\n')
+  const frame = child.stdin.read()
+  assert.equal(frame[0],129)
+  assert.equal(frame[1] & 128,128)
+  const decoded = frame.subarray(6).map((byte,i)=>byte^frame[2+i%4])
+  assert.deepEqual(JSON.parse(decoded.toString()),request)
+  const result = {id:1,result:{status:'已完成'}}
+  const payload = Buffer.from(JSON.stringify(result))
+  const pos = payload.indexOf('已')+1
+  const message = Buffer.concat([Buffer.from([1,pos]), payload.subarray(0,pos),
+    Buffer.from([137,1,12,128,payload.length-pos]), payload.subarray(pos)])
+  for (const byte of message) child.stdout.write(Buffer.from([byte]))
+  assert.equal(child.stdin.read()[0],138)
+  assert.deepEqual(replies,[result])
+  channel.close()
 })
 
 test('a standalone background server stays alive through its own turn and exits afterwards', async t => {

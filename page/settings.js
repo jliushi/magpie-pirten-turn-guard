@@ -17,6 +17,9 @@ const fields = document.querySelector('fieldset')
 const enabled = document.querySelector('#enabled')
 const nativeFailures = document.querySelector('#nativeFailures')
 const xingchiEnabled = document.querySelector('#xingchiEnabled')
+const xingchiStrategy = document.querySelector('#xingchiStrategy')
+const xingchiContinue = document.querySelector('#xingchiContinue')
+const xingchiFallback = document.querySelector('#xingchiFallback')
 const xingchiStatus = document.querySelector('#xingchi-status')
 const resumeXingchi = document.querySelector('#resumeXingchi')
 const protectTools = document.querySelector('#protect-tools')
@@ -93,6 +96,15 @@ const deliveryIssues = {
 
 // Outcomes kept per conversation, each with what the user can do about it.
 const outcomes = {
+  'compact-unavailable': () => '星驰原会话暂时无法由插件控制。请在原会话使用 /compact。',
+  'compact-window': () => '星驰原窗口有草稿或无法确认输入状态。请检查原会话，必要时使用 /compact。',
+  'compact-settings': () => 'Codex 的直连地址或原会话权限与记录不符，已暂停本次操作。',
+  'compact-unconfirmed': () => '星驰原生压缩或继续任务的结果尚未确认，请查看原会话。',
+  'compact-failed': () => '星驰原生压缩失败，请在 Codex 原会话查看原因。',
+  'compact-ready': () => '星驰原会话已压缩，可以继续输入。',
+  'compact-resumed': () => '星驰原会话已压缩，Codex 已接收继续任务的消息。',
+  'compact-resume-failed': () => '星驰原会话已压缩，继续任务时再次失败。请在原会话查看原因。',
+  'compact-queued': () => '星驰原会话已压缩。继续任务的消息已排队，在官方 Codex 打开原会话后执行。',
   'handoff-started': () => '已发送接续消息，可在新会话查看进度。',
   'group-preparing': () => '正在核对群成员交接，等待新会话读取摘要和补投消息。',
   'group-confirming': () => '已提交群成员切换，正在核对成员绑定和消息回执。请勿重复派发。',
@@ -291,6 +303,9 @@ function renderManual(current, paused) {
 
 const directStates = {
   listening: '正在监听星驰直连会话',
+  'waiting-client': '原会话正由 Codex 窗口占用，正在等待控制权。',
+  compacting: 'Codex 正在原会话压缩上下文…',
+  resuming: '压缩已完成，正在原会话继续任务…',
   waiting: '等待 Codex 创建本地会话',
   missing: '未找到星驰直连配置，请检查 Codex 的供应商地址。',
   blocked: '星驰守护已暂停。请先处理历史校验或账号限制，再恢复。',
@@ -330,7 +345,8 @@ function renderStatus() {
   if (!active) label = '已关闭'
   else if (paused) label = current ? '已暂停' : '上次记录为暂停'
   else if (options.targets?.length === 0 || options.triggers?.length === 0) label = '未选择接续范围'
-  else if (!ids.size && direct) label = directState === 'listening' ? '正在监控' : directState === 'blocked' ? '已暂停' : '待命'
+  else if (!ids.size && direct) label = ({listening:'正在监控', compacting:'正在压缩', resuming:'正在继续',
+    'waiting-client':'等待原会话', blocked:'已暂停'})[directState] || '待命'
   else if (!ids.size) label = '未选择供应商'
   else if (providerIds && ![...ids].some(id => providerIds.has(id))) label = '供应商不可用'
   else if (runtime === undefined) label = ''
@@ -414,6 +430,20 @@ function render() {
   nativeFailures.disabled = !enabled.checked
   xingchiEnabled.checked = options.xingchiEnabled === true
   xingchiEnabled.disabled = !enabled.checked
+  const compact = options.xingchiStrategy !== 'handoff'
+  if (xingchiStrategy && xingchiContinue && xingchiFallback) {
+    document.querySelector('#xingchi-options').hidden = !xingchiEnabled.checked
+    document.querySelector('#xingchi-compact-options').hidden = !compact
+    xingchiStrategy.value = compact ? 'compact' : 'handoff'
+    xingchiStrategy.disabled = !enabled.checked || !xingchiEnabled.checked
+    xingchiContinue.checked = options.xingchiContinue !== false
+    xingchiContinue.disabled = xingchiStrategy.disabled || !compact
+    xingchiFallback.checked = options.xingchiFallback === true
+    xingchiFallback.disabled = xingchiStrategy.disabled || !compact
+    document.querySelector('#xingchi-action').textContent = compact
+      ? '确认轮数到限后，自动调用 Codex 原生 /compact。每个失败轮次最多一次。'
+      : '用本地交接文件在新会话继续，按下方接续方式打开。'
+  }
   askBranch.checked = options.askBranch === true
   askBranch.disabled = !enabled.checked
   continueSubagents.checked = options.continueSubagents === true
@@ -463,7 +493,10 @@ function render() {
     gatewayHelp.hidden = xingchiEnabled.checked && !selected().size
     const directHelp = document.querySelector('#xingchi-delivery')
     directHelp.hidden = !xingchiEnabled.checked
-    directHelp.textContent = directDelivery[deliveryMode.value]
+    const compactHelp = deliveryMode.value === 'background'
+      ? '星驰只通过后台压缩。原窗口独占会话时，等待它释放会话。'
+      : '星驰优先通过后台压缩。Windows 独占会话需确认原窗口和空输入框。'
+    directHelp.textContent = compact ? compactHelp : directDelivery[deliveryMode.value]
   }
   const ids = selected()
   for (const button of [...providers.querySelectorAll('button'), ...availableProviders.querySelectorAll('button')]) {
@@ -592,6 +625,11 @@ fields.addEventListener('change', event => {
   if (!onMac) delete next.tabMode
   if (options.nativeFailures !== undefined || !nativeFailures.checked) next.nativeFailures = nativeFailures.checked
   if (options.xingchiEnabled !== undefined || xingchiEnabled.checked) next.xingchiEnabled = xingchiEnabled.checked
+  if (xingchiEnabled.checked && xingchiStrategy && xingchiContinue && xingchiFallback) {
+    next.xingchiStrategy = xingchiStrategy.value === 'handoff' ? 'handoff' : 'compact'
+    next.xingchiContinue = xingchiContinue.checked
+    next.xingchiFallback = xingchiFallback.checked
+  }
   if (enabled.checked && xingchiEnabled.checked && (!options.xingchiEnabled || options.enabled === false)) {
     next.xingchiSince = Date.now()
   }

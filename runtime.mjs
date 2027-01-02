@@ -17,6 +17,8 @@ export { installedPlugin } from './config.mjs'
 // Outcomes the user should know about. Each source keeps its latest one, plus
 // separate ones for sub-agents and drafts, until replaced, cleared or expired.
 export const noticeStatuses = new Set(['resumed-background', 'needs-open', 'app-server-profile', 'missing-directory',
+  'compact-unavailable', 'compact-unconfirmed', 'compact-failed', 'compact-ready', 'compact-resumed', 'compact-queued',
+  'compact-window', 'compact-settings', 'compact-resume-failed',
   'codex-missing', 'history-unreadable', 'subagent-queued', 'subagent-interrupted', 'draft-cut', 'early-limit',
   'resume-unconfirmed', 'app-server-failed', 'forwarded', 'forward-refused', 'subagent-early-limit',
   'subagent-loop-guard', 'run-stopped',

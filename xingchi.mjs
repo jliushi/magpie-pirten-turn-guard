@@ -1,3 +1,5 @@
+export const compactPrompt = '【星驰 压缩后继续】请根据压缩摘要和当前工作区，继续刚才因会话轮数上限中断的任务。遵守原有要求和授权，先核对进度，避免重复操作。'
+
 // The gateway provider list and Codex's direct providers are separate namespaces.
 export function xingchiAlias(id) {
   return typeof id === 'string' && /^(?:xc|xingchi|xingchiapi)$/i.test(id)

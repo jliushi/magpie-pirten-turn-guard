@@ -6,7 +6,7 @@ import { xingchiFailure } from './xingchi.mjs'
 // The index is a hint. Only the last completed task of a user conversation
 // can trigger a handoff. readHandoff subsequently checks the full record.
 const housekeeping = new Set(['thread_settings_applied', 'thread_name_updated', 'token_count'])
-export function terminalEvent(tail) {
+export function finalTask(tail) {
   if (!tail.endsWith('\n')) return
   const lines = tail.trimEnd().split('\n')
   for (let index = lines.length - 1; index >= 0; index--) {
@@ -17,11 +17,16 @@ export function terminalEvent(tail) {
     const event = row.payload
     if (housekeeping.has(event?.type)) continue
     if (event?.type === 'item_completed' && event.item?.type === 'CommandExecution' && Number.isInteger(event.item.exit_code)) continue
-    if (event?.type !== 'task_complete' || !event.error || typeof event.turn_id !== 'string' || !event.turn_id) return
+    if (event?.type !== 'task_complete' || typeof event.turn_id !== 'string' || !event.turn_id) return
     const ended = Date.parse(row.timestamp)
     if (Number.isFinite(ended)) return {turn: event.turn_id, ended, error: event.error}
     return
   }
+}
+
+export function terminalEvent(tail) {
+  const task = finalTask(tail)
+  if (task?.error) return task
 }
 
 // No raw errors, conversation content or file paths are persisted in the job.

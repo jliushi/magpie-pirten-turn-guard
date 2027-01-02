@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from 'node:util'
 import path from 'node:path'
 import * as zlib from 'node:zlib'
 import { continuation, defaultPrompt, renderTemplate } from './config.mjs'
-import { nativeStatus, xingchiAlias, xingchiFailure } from './xingchi.mjs'
+import { compactPrompt, nativeStatus, xingchiAlias, xingchiFailure } from './xingchi.mjs'
 
 export const sessionId = /^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[a-f0-9]{4}-[a-f0-9]{12}$/i
 // 用量面板独立估算。接续只核对上游拦截和对应的失败轮次。
@@ -892,6 +892,7 @@ export async function readHandoff(home, file, request) {
   // Keep only their call IDs in memory, never the tool arguments or answers.
   const questionTurns = new Map()
   let questionCalls = [], userInTurn = false
+  let compactFollowup = false
   let group, previousGroup, groupSeen=false, privateGroup=false
   let runningCommands = new Set()
   const commandOwners = new Map()
@@ -1049,6 +1050,7 @@ export async function readHandoff(home, file, request) {
           belayAgents = []
           questionCalls = []
           userInTurn = false
+          compactFollowup = false
           goal.triggered = p.turn_attribution?.turn_trigger === 'goal'
           goal.updated = false
           failedMode = applied?.collaboration_mode
@@ -1156,6 +1158,10 @@ export async function readHandoff(home, file, request) {
           }
         }
         if (text) idleReview = idleReviewPrompt.test(text)
+        if (direct && own && text === compactPrompt) {
+          compactFollowup = true
+          continue
+        }
         if (own && (mac || archive) && (surface === 'desktop' || surface === 'cli' || surface === 'orca') && text.startsWith('<send_user_message_question_reply>')) {
           try {
             const replies=JSON.parse(text.slice(text.indexOf('>')+1,text.lastIndexOf('</')))
@@ -1195,7 +1201,7 @@ export async function readHandoff(home, file, request) {
           continue
         }
         const images = p.content.some(part => part.type === 'input_image')
-        if (own && text && text !== branchPrompt && !match) userInTurn = true
+        if (own && ((text && text !== branchPrompt && !match) || (direct && images))) userInTurn = true
         if ((text && !idleReviewPrompt.test(text)) || images) {
           const item = { line, text: clip(text, 16000), images }
           user.push(item)
@@ -1229,6 +1235,13 @@ export async function readHandoff(home, file, request) {
   // The gateway supplies the upstream status. Codex must independently record
   // a failed final turn. The supplier's message may be empty or absent.
   if (!mac && !matchesFailure()) return
+  // A failed /compact or an immediate failure of our own continuation must
+  // never look like another user request and recursively start compaction.
+  if (direct && !userInTurn && compactFollowup) {
+    if (request.forCompaction && !advanced) return {status: 'compact-resume-failed', surface}
+    return
+  }
+  if (direct && !userInTurn && request.forCompaction) return
   if (request.background && meta?.originator !== 'pirten_guard') return
   if (unreadable) return {status: 'history-unreadable', version, advanced}
   if (request.background && (!parent || idleReview)) return

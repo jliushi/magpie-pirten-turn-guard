@@ -65,7 +65,7 @@ async function writeAtomic(file, text) {
 }
 
 // Exclusive creation with the content, so a crash never leaves an empty lock.
-async function createExclusive(file, text) {
+export async function createExclusive(file, text) {
   const tmp = temporary(file)
   await writeFile(tmp, text, {mode: 0o600})
   try {

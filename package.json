@@ -1,10 +1,10 @@
 {
   "name": "magpie-pirten-turn-guard",
-  "version": "1.18.2-xingchi.2",
+  "version": "1.18.2-xingchi.3",
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Pirten百轮守护 · Magpie 插件，在插件内监听 Codex 原生失败事件，支持 Pirten 接续和星驰守护。",
+  "description": "Pirten百轮守护 · Magpie 插件，支持 Pirten 失败接续和星驰原会话自动压缩。",
   "keywords": [
     "magpie-plugin",
     "magpie",
@@ -23,6 +23,10 @@
   "files": [
     "pirten.hooks.mjs",
     "codex-watcher.mjs",
+    "codex-control.mjs",
+    "xingchi-compact.mjs",
+    "xingchi-window.mjs",
+    "xingchi-desktop.ps1",
     "native-failures.mjs",
     "xingchi.mjs",
     "privacy.middleware.mjs",
@@ -70,8 +74,8 @@
   "magpie": {
     "name": "Pirten百轮守护",
     "summary": {
-      "zh": "GPT 单会话上限 100 轮 / 100 次调用 / 250K 单次输入。支持 Codex 原生失败补接和星驰守护。",
-      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT session limits are 100 replies / 100 calls / 250K input tokens per request. Includes optional Xingchi monitoring in Magpie."
+      "zh": "GPT 单会话上限 100 轮 / 100 次调用 / 250K 单次输入。支持 Codex 原生失败补接和星驰到限后原生压缩。",
+      "en": "Continue after an upstream HTTP 400 ends a Codex turn. GPT session limits are 100 replies / 100 calls / 250K input tokens per request. Optional native Codex compaction for Xingchi."
     },
     "hooks": "./pirten.hooks.mjs",
     "middleware": "./privacy.middleware.mjs",
@@ -82,6 +86,9 @@
       "enabled": true,
       "nativeFailures": true,
       "xingchiEnabled": false,
+      "xingchiStrategy": "compact",
+      "xingchiContinue": true,
+      "xingchiFallback": false,
       "xingchiSince": 0,
       "xingchiResumeAfter": 0,
       "handoffRetentionHours": 24,

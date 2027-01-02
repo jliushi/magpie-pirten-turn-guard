@@ -13,6 +13,7 @@ import { isStopped, recordStop } from './stop.mjs'
 import { recentCodexThreads } from './threads.mjs'
 import { pollDesktopArchives } from './windows-archive.mjs'
 import { directXingchi } from './xingchi.mjs'
+import { compactXingchi, reconcileCompactions } from './xingchi-compact.mjs'
 
 const hour = 3600_000
 
@@ -52,10 +53,16 @@ export function createNativeGuard(home, {options, gateway, report = () => {}, st
   const changed = new Set(), cache = new Map(), running = new Map(), completed = new Set()
   const retry = new Map(), received = new Set()
   const started = now()
-  let listener, root, timer, stopped = false, busy, lastScope, maintenance = 0, sweep = 0, state
+  let listener, root, timer, stopped = false, busy, lastScope, maintenance = 0, sweep = 0, state, baseState
   let enabledRoutes = new Set()
 
   function update(value) {
+    baseState = value
+    if (value === 'listening') {
+      const current = [...running.values()].find(job => job.phase)
+      if (current) value = current.phase
+      else if ([...retry.values()].some(job => job.request.reason === 'compact-locked')) value = 'waiting-client'
+    }
     if (value === state) return
     state = value
     status(value)
@@ -108,27 +115,39 @@ export function createNativeGuard(home, {options, gateway, report = () => {}, st
       return
     }
     const controller = new AbortController()
-    const job = {controller, request}
+    const compact = settings.xingchiStrategy !== 'handoff' && !request.pendingDelivery
+    const job = {controller, request, compact}
     const active = () => {
-      try { return !controller.signal.aborted && allowed(request.provider, job.request) && routes(home).has(request.provider) }
+      try {
+        const current = options()
+        if (!current || controller.signal.aborted) return false
+        const usingCompact = current.xingchiStrategy !== 'handoff'
+        if (usingCompact !== compact && !(request.pendingDelivery && current.xingchiFallback === true)) return false
+        return allowed(request.provider, job.request) && routes(home).has(request.provider)
+      }
       catch { return false }
     }
     running.set(key, job)
     job.done = (async () => {
       let outcome
       try {
-        outcome = await deliver(home, {...request, active, signal: controller.signal,
+        const task = {...request, active, signal: controller.signal,
           onScope: scope => { job.request = {...request, ...scope} },
           preferences: continuation(settings), resumeAfterStop: settings.xingchiResumeAfter,
           archiveOriginal: settings.archiveOriginal === true && process.platform === 'win32',
-          deliveryMode: ['window', 'background'].includes(settings.deliveryMode) ? settings.deliveryMode : 'auto'})
+          deliveryMode: ['window', 'background'].includes(settings.deliveryMode) ? settings.deliveryMode : 'auto'}
+        outcome = compact ? await compactXingchi(home, task, {options, binaries, open, deliver,
+          phase(value) { job.phase = value; update(baseState) }}) : await deliver(home, task)
       } catch { outcome = 'app-server-failed' }
       finally { running.delete(key) }
       report(request.id, outcome)
-      if (['app-server-failed', 'codex-missing', 'claimed', 'missing'].includes(outcome) && (request.retry || 0) < 3 && active()) {
+      const locked = outcome === 'compact-locked'
+      if ((locked || (['app-server-failed', 'codex-missing', 'claimed', 'missing'].includes(outcome) &&
+          (request.retry || 0) < 3)) && active()) {
         const attempt = (request.retry || 0) + 1
         retry.set(key, {request: {...request, retry: attempt, reason: outcome}, after: now() + 5000 * attempt})
       }
+      update(outcome === 'blocked' ? 'blocked' : baseState)
     })()
   }
 
@@ -163,11 +182,14 @@ export function createNativeGuard(home, {options, gateway, report = () => {}, st
 
   async function reconcile(settings, time, blocked) {
     const sources = [...enabledRoutes]
-    const scope = JSON.stringify([sources, blocked, settings.xingchiSince, settings.targets, settings.triggers])
+    const scope = JSON.stringify([sources, blocked, settings.xingchiSince, settings.targets, settings.triggers,
+      settings.xingchiStrategy, settings.xingchiContinue, settings.xingchiFallback])
     if (scope === lastScope) return
     const cancelling = []
-    for (const {request, controller, done} of running.values()) {
-      if (allowed(request.provider, request)) continue
+    const compact = settings.xingchiStrategy !== 'handoff'
+    const handoff = !compact || settings.xingchiFallback === true
+    for (const {request, controller, done, compact: wasCompact} of running.values()) {
+      if (allowed(request.provider, request) && (request.pendingDelivery ? handoff : compact === wasCompact)) continue
       controller.abort()
       cancelling.push(done)
     }
@@ -175,15 +197,21 @@ export function createNativeGuard(home, {options, gateway, report = () => {}, st
     // Sweep only after it has finished saving or removing the pending record.
     await Promise.allSettled(cancelling)
     for (const [key, {request}] of retry) {
-      if (!allowed(request.provider, request)) retry.delete(key)
+      if (!allowed(request.provider, request) || (request.pendingDelivery && !handoff) ||
+          (!compact && (request.recoveringCompact || request.reason === 'compact-locked'))) retry.delete(key)
     }
     const commands = []
     const command = async index => {
       if (!commands.length) for await (const binary of binaries('desktop')) commands.push(binary)
       return commands[index || 0]
     }
-    await withdrawPending(home, command, allowed, open, true)
-    const requests = enabledRoutes.size ? await recoverPending(home, enabledRoutes, settings.xingchiSince, true) : []
+    await withdrawPending(home, command, (provider, job) => handoff && allowed(provider, job), open, true)
+    const requests = await reconcileCompactions(home, (provider, job) => compact && settings.xingchiContinue !== false &&
+      allowed(provider, job), command, open, time)
+    if (enabledRoutes.size && handoff) {
+      const deliveries = await recoverPending(home, enabledRoutes, settings.xingchiSince, true)
+      for (const request of deliveries) requests.push({...request, pendingDelivery: true})
+    }
     for (const request of requests) {
       if (!allowed(request.provider, request)) continue
       const key = request.id + ':' + request.turn
@@ -263,7 +291,7 @@ export function createNativeGuard(home, {options, gateway, report = () => {}, st
       // user message. Keep looking up the changed ID while the delay runs.
       const delay = request.direct ? settings.delaySeconds : Math.max(3, Number(settings.delaySeconds) || 1)
       if (handoffDelay(request.ended, delay, time)) changed.add(request.id)
-      else submit(request, settings)
+      else if (!retry.has(request.id + ':' + request.turn)) submit(request, settings)
     }
     for (const [key, task] of retry) {
       if (task.after > time || running.has(key)) continue

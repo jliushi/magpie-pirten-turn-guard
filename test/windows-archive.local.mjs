@@ -2,7 +2,9 @@
 // Uses a temporary CODEX_HOME and an HTTP server
 // bound to loopback only. No access to the user's gateway, sessions or keys.
 import assert from 'node:assert/strict'
+import {spawn} from 'node:child_process'
 import {randomUUID} from 'node:crypto'
+import {existsSync} from 'node:fs'
 import {mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile} from 'node:fs/promises'
 import {createServer} from 'node:http'
 import os from 'node:os'
@@ -14,14 +16,20 @@ import {appServer, findDesktopCodex, successorFor, withServer, writerHeld} from 
 import {transfer} from '../launch.mjs'
 import {archiveRow} from '../threads.mjs'
 import {pollDesktopArchives} from '../windows-archive.mjs'
+import {compactPrompt} from '../xingchi.mjs'
 
-const direct = process.argv.includes('--xingchi')
+const compact = process.argv.includes('--xingchi-compact')
+const gated = compact && process.argv.includes('--gated')
+const shared = compact && !gated && !process.argv.includes('--cold')
+const direct = compact || process.argv.includes('--xingchi')
 const bin = process.argv.includes('--cli') ? [process.argv.at(-1)] : await findDesktopCodex()
 assert.ok(bin, 'Install Codex for Windows first')
 const openai = process.argv.includes('--openai')
 assert.ok(!(openai && direct), 'select one isolated route')
 const endpoint = openai ? '/backend-api/codex' : '/v1'
-const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'pirten-local-desktop-')))
+// A Windows control socket's full path must fit SUN_LEN.
+const prefix = shared ? 'xc-test-' : 'pirten-local-desktop-'
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), prefix)))
 const home = path.join(root,'.codex'), cwd = path.join(root,'workspace')
 const env = {HOME:root, USERPROFILE:root, CODEX_HOME:home, TEMP:root, TMP:root,
   ...(openai && {OPENAI_API_KEY:randomUUID()}),
@@ -34,7 +42,8 @@ const failure = direct ? '当前会话模型已回复 100 轮，达到上限。C
   : '当前会话已达 100 轮上限，请新开会话继续。'
 const initial = 'local test ' + randomUUID()
 const methods = [], unexpected = []
-let guard, old, next, reader, source, calls = 0
+let guard, old, next, reader, source, owner, calls = 0
+const summary = 'local compacted summary ' + randomUUID()
 const local = createServer(async (req,res) => {
   // The built-in provider tries a WebSocket upgrade before HTTP streaming.
   if (openai && req.method === 'GET' && req.url === endpoint + '/responses' && req.headers.upgrade?.toLowerCase() === 'websocket') {
@@ -55,10 +64,21 @@ const local = createServer(async (req,res) => {
     res.end(JSON.stringify({error:{message:failure, type:'invalid_request_error', code:'invalid_request_error'}}))
     return
   }
-  const id = 'resp_' + randomUUID(), text = 'Local reply'
+  const id = 'resp_' + randomUUID(), text = compact && calls===2 ? summary : 'Local reply'
   const events = [{type:'response.created',response:{id}}]
   let item
-  if (calls === 2) {
+  if (compact) {
+    const last = JSON.parse(body).input.filter(item=>item.role==='user').at(-1).content[0].text
+    if (calls===2) {
+      assert.match(last,/CONTEXT CHECKPOINT COMPACTION/)
+      assert.ok(body.includes(initial))
+    } else {
+      assert.equal(calls,3)
+      assert.equal(last,compactPrompt)
+      assert.ok(body.includes(summary))
+    }
+  }
+  if (calls === 2 && !compact) {
     const prompt = JSON.parse(body).input.filter(i=>i.role === 'user').at(-1).content[0].text
     if (direct) {
       assert.ok(prompt.startsWith('【星驰 自动接续 ' + source + '】'))
@@ -71,7 +91,7 @@ const local = createServer(async (req,res) => {
       name:'exec_command',arguments:JSON.stringify({cmd,login:false})}
     events.push({type:'response.output_item.added',item:{...item,arguments:''},output_index:0})
   } else {
-    if (direct) assert.ok(body.includes(initial), 'task received from brief.json')
+    if (direct && !compact) assert.ok(body.includes(initial), 'task received from brief.json')
     item = {type:'message',id:'msg_'+randomUUID(),role:'assistant',status:'completed',content:[{type:'output_text',text}]}
     events.push({type:'response.output_item.added',item:{...item,content:[]},output_index:0},
       {type:'response.output_text.delta',delta:text,item_id:item.id,output_index:0,content_index:0})
@@ -84,28 +104,69 @@ const local = createServer(async (req,res) => {
   res.end()
 })
 async function client() {
-  const c = appServer(bin,env,15000)
+  const c = appServer(bin,env,15000,shared ? 'control' : false)
   try {
     await c.call('initialize',{clientInfo:{name:'codex_work_desktop',version:'1'},capabilities:{experimentalApi:true,requestAttestation:false}})
     c.notify('initialized',{})
     return c
   } catch (error) { await c.close(); throw error }
 }
-async function completed(id) {
+async function completed(id, ordinal=1) {
   for (let i=0; i<250; i++) {
     const file = await findRollout(home,id)
     if (file) {
       const lines = (await readFile(file,'utf8')).split('\n')
+      let count = 0
       for (const line of lines.slice(0,-1)) {
         const r = JSON.parse(line)
-        if (r.type === 'event_msg' && r.payload.type === 'task_complete') return r
+        if (r.type === 'event_msg' && r.payload.type === 'task_complete' && ++count===ordinal) return r
       }
     }
     await sleep(100)
   }
   throw new Error('Timed out after ' + calls + ' local requests')
 }
-try {
+async function verifyCompact(server, failed, original, before) {
+  if (!shared) {
+    await old.close()
+    old = undefined
+  }
+  const at = Date.parse(failed.timestamp)
+  let result
+  guard = createNativeGuard(home, {
+    now:()=>at+3000, routes:()=>new Set([provider]), binaries:()=>[bin], open:server,
+    options:()=>({xingchiEnabled:true, xingchiSince:at-1, deliveryMode:'background'}),
+    report:(thread,status)=>{ if (thread===source) result=status },
+    deliver:()=>assert.fail('unexpected new thread')
+  })
+  await guard.poll()
+  for (let i=0; i<300 && !result; i++) await sleep(100)
+  assert.equal(result,gated?'compact-queued':'compact-resumed',methods.join(', '))
+  if (gated) {
+    assert.equal(calls,2)
+    next = await client()
+    assert.equal((await next.call('thread/queue/list',{threadId:source})).data.length,1)
+    const loaded = await next.call('thread/resume',{threadId:source,excludeTurns:true})
+    assert.equal(loaded.approvalPolicy,'on-request')
+  }
+  const reply = await completed(source,3)
+  assert.ok(!reply.payload.error,reply.payload.error?.message)
+  await guard.poll()
+  const after = await readFile(original)
+  assert.deepEqual(after.subarray(0,before.length),before)
+  assert.ok(after.subarray(before.length).toString().includes('"type":"compacted"'))
+  assert.equal(methods.filter(m=>m==='thread/compact/start').length,1)
+  assert.equal(methods.filter(m=>m==='turn/start').length,gated?0:1)
+  assert.equal(methods.filter(m=>m==='thread/queue/add').length,gated?1:0)
+  const folder = handoffFolder(home,source,await turnKey(home,source,failed.payload.turn_id))
+  assert.ok(!existsSync(path.join(folder,'brief.json')))
+  assert.equal(calls,3)
+  assert.deepEqual(unexpected,[])
+  console.log('Xingchi offline Codex verified:',shared?'control socket':gated?'approval queue':'cold resume',
+    'one native compaction, same thread, summary used, original bytes intact.')
+}
+
+async function run() {
   await mkdir(home)
   await mkdir(cwd)
   await new Promise(resolve=>local.listen(0,'127.0.0.1',resolve))
@@ -119,9 +180,15 @@ try {
   await writeFile(path.join(home,'config.toml'), 'model="'+model+'"\ncheck_for_update_on_startup=false\n'+route+
     '\n[features]\napps=false\nplugins=false\n[analytics]\nenabled=false\n')
   assert.equal(configuredXingchi(home).size, 0, 'production guard refuses all loopback addresses')
+  if (shared) {
+    const socket = path.join(home,'app-server-control','app-server-control.sock')
+    owner = spawn(bin[0],['app-server','--listen','unix://'],{env,cwd,windowsHide:true,stdio:'ignore'})
+    for (let n=0; n<100 && !existsSync(socket) && owner.exitCode===null; n++) await sleep(100)
+    assert.ok(existsSync(socket),'isolated Codex control socket is unavailable')
+  }
   old = await client()
-  const result = await old.call('thread/start',{cwd,model,modelProvider:provider,sandbox:'danger-full-access',
-    approvalPolicy:'never',threadSource:'user'})
+  const result = await old.call('thread/start',{cwd,model,modelProvider:provider,sandbox:compact?'read-only':'danger-full-access',
+    approvalPolicy:gated||shared?'on-request':'never',threadSource:'user'})
   source = result.thread.id
   await old.call('turn/start',{threadId:source,input:[{type:'text',text:initial,text_elements:[]}]})
   const failed = await completed(source)
@@ -132,11 +199,14 @@ try {
   const before = await readFile(original)
   // Only the guard's read-only verification sees a fixture URL. Codex's
   // configuration, environment and every model connection stay on loopback.
-  const server = (cmd,_,work) => withServer(cmd,env,async rpc => {
+  const server = (cmd,_,work,mode) => withServer(cmd,env,async rpc => {
     if (!direct) return work(rpc)
-    return work({async call(method, args) {
+    return work({holdForTurn:rpc.holdForTurn.bind(rpc),async call(method, args) {
       methods.push(method)
-      assert.ok(!['thread/inject_items','turn/start','thread/compact/start'].includes(method))
+      if (compact) {
+        assert.ok(!['thread/inject_items','thread/start','thread/archive'].includes(method))
+        if (args.threadId) assert.equal(args.threadId,source)
+      } else assert.ok(!['thread/inject_items','turn/start','thread/compact/start'].includes(method))
       const reply = await rpc.call(method, args)
       if (method === 'config/read') {
         const route = reply.config.model_providers[provider]
@@ -145,7 +215,8 @@ try {
       }
       return reply
     }})
-  })
+  },mode)
+  if (compact) return verifyCompact(server,failed,original,before)
   const deliver = (dir,request) => transfer(dir,request,undefined,(dir,input)=>successorFor(dir,input,bin,server),
     async (_dir, _brief, thread, controls) => {
       assert.equal(calls, 1, 'preparation and queuing never run a model')
@@ -162,7 +233,7 @@ try {
     let pending, state
     guard = createNativeGuard(home, {
       now: () => Date.parse(failed.timestamp) + 2000,
-      options: () => ({xingchiEnabled:true, xingchiSince:Date.parse(failed.timestamp)-1, archiveOriginal:true, delaySeconds:1}),
+      options: () => ({xingchiEnabled:true, xingchiStrategy:'handoff', xingchiSince:Date.parse(failed.timestamp)-1, archiveOriginal:true, delaySeconds:1}),
       routes: () => new Set([provider]), status: value => { state = value },
       deliver(dir, request) {
         assert.equal(request.turn, failed.payload.turn_id)
@@ -212,13 +283,21 @@ try {
   assert.equal(calls,3)
   assert.deepEqual(unexpected,[])
   console.log(direct ? 'Xingchi' : 'Pirten', 'offline Codex verified: failed turn, full brief read, response, writer release, source archived, reader retained.')
+}
+try {
+  await run()
 } finally {
   await guard?.close()
   await Promise.allSettled([old?.close(),next?.close()])
+  if (owner && owner.exitCode===null) {
+    const exited = new Promise(resolve=>owner.once('exit',resolve))
+    owner.kill()
+    await exited
+  }
   local.closeAllConnections()
   local.close()
   assert.equal(path.dirname(await realpath(root)),await realpath(os.tmpdir()))
-  assert.ok(path.basename(root).startsWith('pirten-local-desktop-'))
+  assert.ok(path.basename(root).startsWith(prefix))
   for (let n=0; n<30; n++) {
     try { await rm(root,{recursive:true,force:true}); break }
     catch (error) {

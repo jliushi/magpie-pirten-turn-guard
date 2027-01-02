@@ -79,6 +79,35 @@ class TerminalReplay(unittest.TestCase):
         patches.start()
         self.addCleanup(patches.stop)
 
+    def test_compact_requires_the_native_suggestion_and_an_exact_echo(self):
+        command = "/compact"
+        echo = "› /compact"
+        suggestion = "› /compact  summarize conversation to prevent hitting the context limit"
+        frame = (len(echo), [suggestion, echo], [MODEL])
+        self.assertEqual(tab.composer_status(frame, MODEL, command), 0)
+        for rows in [[echo], [suggestion], ["› /new  Start new", echo], [suggestion, echo + " 我的草稿"]]:
+            self.assertNotEqual(tab.composer_status((len(echo), rows, [MODEL]), MODEL, command), 0)
+
+    def test_private_compact_does_not_type_over_a_draft_or_confirm_after_cancellation(self):
+        with TemporaryDirectory() as directory, patch.dict(tab.os.environ, {"CODEX_HOME": directory}), \
+                patch.object(tab, "kernel", Mock()), patch.object(tab, "other_writers", return_value=set()):
+            sid = self.new.stem
+            file = Path(directory) / "sessions" / ("rollout-test-" + sid + ".jsonl")
+            file.parent.mkdir()
+            file.write_bytes(b"checked")
+            job = dict(file=str(file), bytes=file.stat().st_size, model=MODEL, id=sid, text="/compact")
+            self.frame = (3, [ERROR, "› a"], [MODEL])
+            self.assertEqual(tab.compact_console(job, lambda *_: True), tab.BUSY)
+            self.assertEqual(self.sent, [])
+            self.frame = IDLE
+            def show_menu(pid, text):
+                self.sent.append(text)
+                self.frame = (10, ["› /compact  summarize", "› /compact"], [MODEL])
+            with patch.object(tab, "send", show_menu):
+                result = tab.compact_console(job, lambda stage, _: stage == "ready")
+            self.assertEqual(result, tab.HANDOFF_UNCONFIRMED)
+            self.assertEqual(self.sent, ["/compact"])
+
     def advance(self, seconds):
         self.time += seconds
 
